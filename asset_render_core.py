@@ -450,6 +450,12 @@ def main():
             view = dict(VIEWS[kind][args.view])
             if args.elevation is not None:
                 view["elevation"] = args.elevation
+            # "turn": the asset faces the wrong way in its FBX (e.g. a backpack showing its straps).
+            # Turning the asset by T around Z == moving camera + lights by -T, so the rig/animation
+            # in the file is never touched.
+            turn = int(job.get("turn", 0) or 0) % 360
+            if turn:
+                view["azimuth"] = view["azimuth"] - turn
             place_lights(lights, view["azimuth"], view["elevation"], kind, args.light)
             frame = pose_frame(objs)
             scene.frame_set(frame)
@@ -460,8 +466,9 @@ def main():
                 raise RuntimeError("The FBX has no renderable geometry.")
             dist = fit_camera(cam, pts, view, args.margin, aspect)
             n_mesh = sum(1 for o in objs if o.type in RENDERABLE)
+            turn_txt = f", turned {turn}°" if turn else ""
             print(f"    {kind}: {len(objs)} object(s), {n_mesh} renderable, frame {frame}, "
-                  f"camera {view['azimuth']:.0f}°/{view['elevation']:.0f}°, distance {dist:.3f}")
+                  f"camera {view['azimuth']:.0f}°/{view['elevation']:.0f}°{turn_txt}, distance {dist:.3f}")
             scene.render.filepath = out_path
             bpy.ops.render.render(write_still=True)
             sec = time.time() - start

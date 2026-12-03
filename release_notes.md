@@ -1,8 +1,8 @@
-**Render Batch v1.4.0** — Windows installer
+**Render Batch v1.4.1** — Asset Render: turn assets that face the wrong way
 
-- New **Setup installer**: download `Render_Batch_Setup_v1.4.0.exe`, run it and click Next → Install like any other program.
-  - No Python needed any more, no admin rights needed.
-  - Start Menu shortcut, optional Desktop shortcut, uninstall from Windows Settings › Apps.
-- **Updates stay one click**: Info & Update → Check for updates downloads the new setup, installs it silently and reopens the app.
-- Your settings are kept (they are stored in %APPDATA%\SCS_Batch_Render).
-- Running from source with `run.bat` still works and still updates the source files as before.
+- New **Turn** column in the Asset Render file list.
+  - Click a file's Turn cell to flip it **0° ↔ 180°** (e.g. a backpack that shows its straps instead of its front).
+  - Select several files, right-click → Turn **0° / 90° / 180° / 270°**.
+  - The turn is remembered per file, per folder.
+- Only the camera and lights move around the asset, so the FBX, its rig and its animation are not changed.
+- The log shows the turn used for each file.

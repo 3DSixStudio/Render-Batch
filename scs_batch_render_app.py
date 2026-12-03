@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QPushButton, QComboBox, QFileDialog, QCheckBox, QRadioButton, QButtonGroup,
     QSpinBox, QTreeWidget, QTreeWidgetItem, QPlainTextEdit, QProgressBar, QMessageBox,
     QHeaderView, QSizePolicy, QFrame, QGraphicsDropShadowEffect, QScrollArea, QStackedWidget,
+    QMenu, QAbstractItemView,
 )
 
 import blender_finder
@@ -1290,14 +1291,26 @@ class MainWindow(QMainWindow):
         c3.head.addWidget(self._btn("None", lambda: self.asset_check_all(False), "pill"))
         self.a_tree = QTreeWidget()
         self.a_tree.setRootIsDecorated(False)
-        self.a_tree.setHeaderLabels(["FBX file", "Image name", "Status"])
+        self.a_tree.setHeaderLabels(["FBX file", "Image name", "Turn", "Status"])
         self.a_tree.setAlternatingRowColors(True)
+        self.a_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.a_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
         self.a_tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.a_tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.a_tree.header().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.a_tree.headerItem().setToolTip(2, "Turn the asset before rendering (fixes assets that show their back).\n"
+                                               "Click the cell to flip 0° ↔ 180°, right-click for 90° / 270°.")
         self.a_tree.itemChanged.connect(lambda *_: self._asset_count())
         self.a_tree.itemDoubleClicked.connect(self._asset_open_item)
+        self.a_tree.itemClicked.connect(self._asset_item_clicked)
+        self.a_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.a_tree.customContextMenuRequested.connect(self._asset_turn_menu)
         c3.lay.addWidget(self.a_tree, 1)
+        turn_note = QLabel("An asset faces the wrong way? Click its Turn cell (0° ↔ 180°) or select several, "
+                           "right-click → Turn. Saved per file.")
+        turn_note.setObjectName("sub")
+        turn_note.setWordWrap(True)
+        c3.lay.addWidget(turn_note)
         self.a_lbl_count = QLabel("No folder selected.")
         self.a_lbl_count.setObjectName("sub")
         c3.lay.addWidget(self.a_lbl_count)
@@ -1361,6 +1374,57 @@ class MainWindow(QMainWindow):
         un = [k for k, it in self.a_items.items() if it.checkState(0) != Qt.Checked]
         self.settings.setdefault("asset_unchecked", {})[self._asset_key_dir] = un
 
+    # ---- per-file turn (asset facing the wrong way)
+    def _asset_turn_of(self, it):
+        try:
+            return int(it.data(2, Qt.UserRole) or 0) % 360
+        except (TypeError, ValueError):
+            return 0
+
+    def _asset_set_turn(self, it, deg):
+        deg = int(deg) % 360
+        self.a_tree.blockSignals(True)
+        it.setData(2, Qt.UserRole, deg)
+        it.setText(2, f"{deg}°")
+        it.setForeground(2, QBrush(C_RENDERING if deg else C_DIM))
+        it.setTextAlignment(2, Qt.AlignCenter)
+        self.a_tree.blockSignals(False)
+        turns = self.settings.setdefault("asset_turn", {}).setdefault(self._asset_key_dir, {})
+        key = it.data(0, Qt.UserRole)
+        if deg:
+            turns[key] = deg
+        else:
+            turns.pop(key, None)
+
+    def _asset_item_clicked(self, it, col):
+        if col == 2 and not self._busy():
+            self._asset_set_turn(it, 0 if self._asset_turn_of(it) else 180)
+            save_settings(self._collect_settings())
+
+    def _asset_turn_menu(self, pos):
+        it = self.a_tree.itemAt(pos)
+        if it is None or self._busy():
+            return
+        sel = self.a_tree.selectedItems()
+        if it not in sel:
+            self.a_tree.clearSelection()
+            it.setSelected(True)
+            sel = [it]
+        menu = QMenu(self)
+        n = len(sel)
+        head = menu.addAction(f"Turn {n} file(s)" if n > 1 else "Turn this asset")
+        head.setEnabled(False)
+        menu.addSeparator()
+        acts = {}
+        for deg, text in ((0, "0°  (as in the FBX)"), (90, "90°  (left side)"),
+                          (180, "180°  (show the back side)"), (270, "270°  (right side)")):
+            acts[menu.addAction(text)] = deg
+        chosen = menu.exec(self.a_tree.viewport().mapToGlobal(pos))
+        if chosen in acts:
+            for i in sel:
+                self._asset_set_turn(i, acts[chosen])
+            save_settings(self._collect_settings())
+
     def asset_scan(self, *_):
         if hasattr(self, "_asset_key_dir"):
             self._asset_remember_unchecked()
@@ -1384,6 +1448,7 @@ class MainWindow(QMainWindow):
         files.sort(key=lambda p: os.path.relpath(p, folder).lower())
 
         unchecked = set(self.settings.get("asset_unchecked", {}).get(self._asset_key_dir, []))
+        turns = dict(self.settings.get("asset_turn", {}).get(self._asset_key_dir, {}))
         used = {}
         self.a_tree.blockSignals(True)
         for p in files:
@@ -1392,7 +1457,7 @@ class MainWindow(QMainWindow):
             n = used.get(name.lower(), 0) + 1
             used[name.lower()] = n
             out_name = name if n == 1 else f"{name}_{n}"
-            it = QTreeWidgetItem([rel, out_name + ".png", ""])
+            it = QTreeWidgetItem([rel, out_name + ".png", "", ""])
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
             it.setCheckState(0, Qt.Unchecked if rel in unchecked else Qt.Checked)
             it.setData(0, Qt.UserRole, rel)
@@ -1403,6 +1468,8 @@ class MainWindow(QMainWindow):
                 it.setForeground(1, QBrush(C_RENDERING))
             self.a_tree.addTopLevelItem(it)
             self.a_items[rel] = it
+            self._asset_set_turn(it, turns.get(rel, 0))
+            self.a_tree.blockSignals(True)
         self.a_tree.blockSignals(False)
         self._asset_count()
         folder_name = os.path.basename(os.path.normpath(folder)) or folder
@@ -1429,8 +1496,8 @@ class MainWindow(QMainWindow):
         if not it:
             return
         self.a_tree.blockSignals(True)
-        it.setText(2, text)
-        it.setForeground(2, QBrush(color))
+        it.setText(3, text)
+        it.setForeground(3, QBrush(color))
         self.a_tree.blockSignals(False)
         self.a_tree.scrollToItem(it)
 
@@ -1500,12 +1567,14 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, APP_NAME, "There is no FBX file to test. Choose a folder first.")
                 return
             rel = it.data(0, Qt.UserRole)
-            jobs.append({"key": rel, "path": os.path.join(folder, rel), "name": it.data(1, Qt.UserRole)})
+            jobs.append({"key": rel, "path": os.path.join(folder, rel), "name": it.data(1, Qt.UserRole),
+                         "turn": self._asset_turn_of(it)})
             out = os.path.join(out, "_Test")
         else:
             for rel, it in self.a_items.items():
                 if it.checkState(0) == Qt.Checked:
-                    jobs.append({"key": rel, "path": os.path.join(folder, rel), "name": it.data(1, Qt.UserRole)})
+                    jobs.append({"key": rel, "path": os.path.join(folder, rel), "name": it.data(1, Qt.UserRole),
+                                 "turn": self._asset_turn_of(it)})
         self.a_is_test = test
         self.a_out_dir = out
         if not jobs:
@@ -1518,8 +1587,10 @@ class MainWindow(QMainWindow):
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(jobs, f, ensure_ascii=False)
 
+        self.a_tree.blockSignals(True)
         for it in self.a_items.values():
-            it.setText(2, "")
+            it.setText(3, "")
+        self.a_tree.blockSignals(False)
         self.a_total = len(jobs)
         self.a_done = 0
         self.a_errors = 0
@@ -1654,9 +1725,9 @@ class MainWindow(QMainWindow):
             msg = f"Stopped after {el}. {self.a_done}/{self.a_total} file(s) done."
             self.a_lbl_now.setText("Stopped")
             for it in self.a_items.values():
-                if it.text(2) == "Rendering...":
-                    it.setText(2, "Stopped")
-                    it.setForeground(2, QBrush(C_ERROR))
+                if it.text(3) == "Rendering...":
+                    it.setText(3, "Stopped")
+                    it.setForeground(3, QBrush(C_ERROR))
         elif self.a_finish:
             ok, fail = self.a_finish.get("ok", 0), self.a_finish.get("fail", 0)
             msg = f"Finished: {ok} OK, {fail} failed, total {el}."
