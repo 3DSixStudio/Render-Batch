@@ -70,7 +70,8 @@ jobs:
              "$(cygpath -m $PWD/test/Monkey.fbx)" "$(cygpath -m $PWD/test/Monkey.fbx)" > test/jobs.json
           "$B" -b --factory-startup --python asset_render_core.py --python-exit-code 1 -- \
              --jobs "$(cygpath -w $PWD/test/jobs.json)" --output "$(cygpath -w $PWD/test/render)" \
-             --width 400 --height 400 --samples 8 | grep -v "Sample" | tail -15
+             --width 400 --height 400 --samples 8 | grep -E "^---|^    |===|!!!"
+          ls -la test/render
 
       - name: Self-test app with the preview
         run: |
@@ -85,8 +86,8 @@ jobs:
       - name: Print images (base64)
         run: |
           du -sh dist/RenderBatch
-          for f in test/shot_front.png test/shot_back.png test/render/default.png test/render/back145.png test/shot_front_window.png; do
-            echo "@@IMG $f"; base64 -w 0 "$f"; echo; echo "@@END"
+          for f in test/shot_front.png test/shot_back.png test/render/*.png test/shot_front_window.png; do
+            echo "@@IMG $f"; base64 -w 0 "$f" || true; echo; echo "@@END"
           done
 
       - uses: actions/upload-artifact@v4
