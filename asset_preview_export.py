@@ -129,6 +129,31 @@ def export_glb(path):
     bpy.ops.export_scene.gltf(filepath=path, export_format='GLB')
 
 
+def fix_glb_materials(path):
+    """Preview only: no see-through. Blended materials become alpha-masked (keeps cut-outs,
+    writes depth) and every material is double-sided (FBX with flipped faces stays solid)."""
+    import struct
+    with open(path, "rb") as f:
+        data = f.read()
+    magic, ver, _ = struct.unpack_from("<III", data, 0)
+    clen, ctype = struct.unpack_from("<II", data, 12)
+    js = json.loads(data[20:20 + clen].decode("utf-8"))
+    rest = data[20 + clen:]
+    n = 0
+    for m in js.get("materials", []):
+        if m.get("alphaMode") == "BLEND":
+            m["alphaMode"] = "MASK"
+            m.setdefault("alphaCutoff", 0.5)
+        m["doubleSided"] = True
+        n += 1
+    nj = json.dumps(js, separators=(",", ":")).encode("utf-8")
+    nj += b" " * ((4 - len(nj) % 4) % 4)
+    out = struct.pack("<III", magic, ver, 12 + 8 + len(nj) + len(rest)) + struct.pack("<II", len(nj), ctype) + nj + rest
+    with open(path, "wb") as f:
+        f.write(out)
+    return n
+
+
 def main():
     args = parse_args()
     glb = args.out + ".glb"
@@ -152,6 +177,10 @@ def main():
         if not baked:
             raise RuntimeError("Nothing to preview after baking the pose.")
         export_glb(glb)
+        try:
+            fix_glb_materials(glb)
+        except Exception as e:
+            print("!!! could not adjust preview materials:", e)
         result = {"ok": True, "kind": kind, "frame": frame,
                   "points": [[round(c, 5) for c in p] for p in points]}
         print(f"=== preview: {os.path.basename(args.fbx)} | {kind} | frame {frame} | "

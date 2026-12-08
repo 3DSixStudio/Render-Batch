@@ -1,0 +1,107 @@
+# Temporary test build for the 3D preview branch (no release). Removed before merging to main.
+name: Preview 3D test
+
+on:
+  push:
+    branches: [fix-preview-2]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build RenderBatch.exe
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller -r requirements.txt
+          pyinstaller installer/RenderBatch.spec --noconfirm
+          du -sh dist/RenderBatch
+          du -sh dist/RenderBatch/_internal/PySide6/* | sort -h | tail -25
+          ls dist/RenderBatch/_internal/PySide6/qml || true
+          ls dist/RenderBatch/_internal/PySide6/plugins || true
+
+      - name: Get Blender
+        run: |
+          curl -sSL -o blender.zip https://download.blender.org/release/Blender4.2/blender-4.2.3-windows-x64.zip
+          7z x -y -oblender blender.zip > /dev/null
+          ls blender
+
+      - name: Make test FBX, export preview, render
+        run: |
+          B="$(ls -d $PWD/blender/blender-*/)blender.exe"
+          mkdir -p test
+          cat > test/make.py <<'EOF'
+          import bpy
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          bpy.ops.mesh.primitive_monkey_add(location=(0, 0, 0.5))
+          m = bpy.context.object
+          mat = bpy.data.materials.new("Orange"); mat.use_nodes = True
+          mat.node_tree.nodes["Principled BSDF"].inputs[0].default_value = (1, 0.35, 0.05, 1)
+          m.data.materials.append(mat)
+          # like many Roblox FBX: "blended" material + flipped faces -> must not look see-through
+          mat.node_tree.nodes["Principled BSDF"].inputs["Alpha"].default_value = 0.999
+          try: mat.surface_render_method = 'BLENDED'
+          except Exception: mat.blend_method = 'BLEND'
+          import bmesh
+          bm = bmesh.new(); bm.from_mesh(m.data); bmesh.ops.reverse_faces(bm, faces=bm.faces); bm.to_mesh(m.data); bm.free()
+          # blue box in FRONT (-Y) and a tall green post on the right (+X): easy to read the angle
+          bpy.ops.mesh.primitive_cube_add(size=0.4, location=(0, -1.2, 0.2))
+          b = bpy.context.object
+          mb = bpy.data.materials.new("Blue"); mb.use_nodes = True
+          mb.node_tree.nodes["Principled BSDF"].inputs[0].default_value = (0.1, 0.3, 1, 1)
+          b.data.materials.append(mb)
+          bpy.ops.mesh.primitive_cylinder_add(radius=0.12, depth=2.0, location=(1.2, 0, 1.0))
+          c = bpy.context.object
+          mc = bpy.data.materials.new("Green"); mc.use_nodes = True
+          mc.node_tree.nodes["Principled BSDF"].inputs[0].default_value = (0.1, 0.8, 0.2, 1)
+          c.data.materials.append(mc)
+          import sys
+          bpy.ops.export_scene.fbx(filepath=sys.argv[-1])
+          EOF
+          "$B" -b --factory-startup --python test/make.py -- "$(cygpath -w $PWD/test/Monkey.fbx)"
+          time "$B" -b --factory-startup --python asset_preview_export.py --python-exit-code 1 -- \
+             --fbx "$(cygpath -w $PWD/test/Monkey.fbx)" --out "$(cygpath -w $PWD/test/preview)"
+          ls -la test
+          head -c 300 test/preview.json; echo
+          printf '[{"key":"a","path":"%s","name":"default"},{"key":"b","path":"%s","name":"back145","azimuth":145,"elevation":20}]' \
+             "$(cygpath -m $PWD/test/Monkey.fbx)" "$(cygpath -m $PWD/test/Monkey.fbx)" > test/jobs.json
+          "$B" -b --factory-startup --python asset_render_core.py --python-exit-code 1 -- \
+             --jobs "$(cygpath -w $PWD/test/jobs.json)" --output "$(cygpath -w $PWD/test/render)" \
+             --width 400 --height 400 --samples 8 | grep -E "^---|^    |===|!!!"
+          ls -la test/render
+
+      - name: Self-test app with the preview
+        run: |
+          export RB_SELFTEST="$(cygpath -w "$PWD/selftest.json")"
+          export RB_SELFTEST_PREVIEW="$(cygpath -w "$PWD/test/preview")"
+          export RB_SELFTEST_SHOT="$(cygpath -w "$PWD/test/shot")"
+          timeout 120 ./dist/RenderBatch/RenderBatch.exe || true
+          for i in $(seq 1 60); do [ -f selftest.json ] && break; sleep 1; done
+          cat selftest.json
+          ls -la test
+
+      - name: Print images (base64)
+        run: |
+          du -sh dist/RenderBatch
+          for f in test/shot_front.png test/shot_back.png test/shot_screen_before.png test/shot_screen_after.png; do
+            echo "@@IMG $f"; base64 -w 4000 "$f" || true; echo; echo "@@END"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: preview-test
+          path: |
+            selftest.json
+            test/*.png
+            test/render/*.png
+            test/preview.json
