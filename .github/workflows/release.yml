@@ -62,6 +62,8 @@ jobs:
           grep -q '"core": true' selftest.json
           grep -q '"asset_core": true' selftest.json
           grep -q '"icon": true' selftest.json
+          grep -q '"preview_script": true' selftest.json
+          grep -q '"preview3d": true' selftest.json
 
       - name: Build installer (Inno Setup)
         if: steps.ver.outputs.exists == 'false'
