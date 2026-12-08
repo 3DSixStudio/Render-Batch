@@ -23,10 +23,28 @@ import math
 import argparse
 import traceback
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import importlib.util
+
+# This script lives next to the Render Batch app's own Python files (_ctypes.pyd, python311.dll ...).
+# Blender must never import those: its Python can be another version (Blender 5.x = Python 3.13).
+# So the app folder is taken OFF sys.path and asset_render_core.py is loaded by file path.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _same(a, b):
+    try:
+        return os.path.normcase(os.path.abspath(a or os.getcwd())) == os.path.normcase(os.path.abspath(b))
+    except Exception:
+        return False
+
+
+sys.path[:] = [p for p in sys.path if not _same(p, _HERE)]
 
 import bpy  # noqa: E402
-import asset_render_core as core  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("rb_asset_render_core", os.path.join(_HERE, "asset_render_core.py"))
+core = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(core)
 
 
 def parse_args():
