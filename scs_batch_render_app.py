@@ -1855,6 +1855,11 @@ class MainWindow(QMainWindow):
         self.pv_t0 = time.time()
         self.pv_out = ""
         proc = QProcess(self)
+        proc.setWorkingDirectory(PREVIEW_CACHE)     # never the app folder (its Python files)
+        env = QProcessEnvironment.systemEnvironment()
+        for var in ("PYTHONPATH", "PYTHONHOME"):
+            env.remove(var)
+        proc.setProcessEnvironment(env)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.readyReadStandardOutput.connect(lambda: self._pv_read(proc))
         proc.finished.connect(lambda code, status: self._pv_export_done(proc, code))
@@ -1890,9 +1895,13 @@ class MainWindow(QMainWindow):
                 with open(base + ".json", "r", encoding="utf-8") as f:
                     err = json.load(f).get("error", "")
             except Exception:
-                tail = [ln for ln in self.pv_out.splitlines() if ln.strip()][-3:]
-                err = " / ".join(tail)
-            self.a_viewer.show_message("Could not make the 3D preview of this file." + (f"\n{err}" if err else ""))
+                err = self.pv_out
+            # full text goes to the Log card, the preview shows only the last line
+            self.a_log.appendPlainText(f"\n=== 3D preview failed: {rel} ===\n{err or self.pv_out}")
+            lines = [ln.strip() for ln in (err or "").splitlines() if ln.strip()]
+            short = self._elide(lines[-1], 160) if lines else ""
+            self.a_viewer.show_message("Could not make the 3D preview of this file."
+                                       + (f"\n{short}" if short else "") + "\n(details in the Log)")
             self.pv_meta.pop(rel, None)
             self._pv_buttons()
 

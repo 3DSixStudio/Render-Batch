@@ -1,0 +1,35 @@
+# Temporary test (no release). Removed before merging to main.
+name: Preview 3D test
+on:
+  push:
+    branches: [fix-preview-py]
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build
+        run: |
+          python -m pip install pyinstaller -r requirements.txt > /dev/null
+          pyinstaller installer/RenderBatch.spec --noconfirm > /dev/null 2>&1
+          ls dist/RenderBatch/_internal | grep -iE "ctypes|python3|preview"
+      - name: Blender 5.0 + preview from the app folder
+        run: |
+          curl -sSL -o blender.zip https://download.blender.org/release/Blender5.0/blender-5.0.0-windows-x64.zip
+          7z x -y -oblender blender.zip > /dev/null
+          B="$(ls -d $PWD/blender/blender-*/)blender.exe"
+          "$B" -b --factory-startup --python-expr "import bpy,sys;bpy.ops.mesh.primitive_monkey_add();bpy.ops.export_scene.fbx(filepath=sys.argv[-1])" -- "$(cygpath -w $PWD/Monkey.fbx)" > /dev/null
+          INT="$PWD/dist/RenderBatch/_internal"
+          mkdir -p cache
+          cd cache
+          "$B" -b --factory-startup --python "$(cygpath -w $INT/asset_preview_export.py)" --python-exit-code 1 -- \
+             --fbx "$(cygpath -w $GITHUB_WORKSPACE/Monkey.fbx)" --out "$(cygpath -w $GITHUB_WORKSPACE/cache/p)" | tail -5
+          ls -la
+          head -c 200 p.json; echo
+          grep -q '"ok": true' p.json
