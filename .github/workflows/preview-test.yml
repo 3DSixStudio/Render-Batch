@@ -87,7 +87,7 @@ jobs:
         run: |
           du -sh dist/RenderBatch
           for f in test/shot_front.png test/shot_back.png test/render/*.png test/shot_front_window.png; do
-            echo "@@IMG $f"; base64 -w 0 "$f" || true; echo; echo "@@END"
+            echo "@@IMG $f"; base64 -w 4000 "$f" || true; echo; echo "@@END"
           done
 
       - uses: actions/upload-artifact@v4
