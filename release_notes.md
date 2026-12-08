@@ -1,5 +1,7 @@
-**Render Batch v1.5.1** — fix 3D preview with Blender 5.x
+**Render Batch v1.5.2** — 3D preview fixes
 
-- Fixed: the Asset Render 3D preview failed with *"Module use of python311.dll conflicts with this version of Python"* on Blender 5.x.
-  Blender was loading the app's own Python files; the preview now keeps Blender's Python separate from the app.
-- When a preview fails, the Preview shows only a short message; the full details go to the Log card.
+- Fixed: dragging the mouse did not rotate the 3D preview (the picture never refreshed).
+  The Preview card no longer uses a drop shadow, which stopped the 3D view from redrawing.
+- Fixed: some assets looked see-through in the 3D preview. Transparent-style materials are shown solid
+  (cut-outs are kept) and back faces are drawn, so models with flipped faces stay solid.
+  Previews made by v1.5.0 / v1.5.1 are rebuilt automatically. The final render is not changed.

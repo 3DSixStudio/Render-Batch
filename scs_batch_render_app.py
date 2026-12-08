@@ -1675,6 +1675,10 @@ class MainWindow(QMainWindow):
     # ================================================================== 3D preview
     def _asset_build_viewer(self, p):
         card = p["card"]
+        # Qt limitation: a QQuickWidget inside a QGraphicsEffect (the card shadow) draws once and
+        # never refreshes -> no rotation. This card gets a border instead of a shadow.
+        card.setGraphicsEffect(None)
+        card.setStyleSheet("QFrame#card { border: 1px solid #e3e7f0; }")
         idx = card.lay.indexOf(self.a_img)
         card.lay.removeWidget(self.a_img)
         self.a_view_stack = QStackedWidget()
@@ -1773,7 +1777,7 @@ class MainWindow(QMainWindow):
     def _pv_cache_base(self, path):
         st = os.stat(path)
         sig = "|".join([os.path.normcase(os.path.abspath(path)), str(st.st_mtime_ns), str(st.st_size),
-                        self._pv_kind_arg(), str(self._pv_smooth()), "v1"])
+                        self._pv_kind_arg(), str(self._pv_smooth()), "v2"])
         return os.path.join(PREVIEW_CACHE, hashlib.sha1(sig.encode("utf-8")).hexdigest()[:20])
 
     def _pv_schedule(self, delay=250):
@@ -3217,12 +3221,41 @@ def main():
                     data["shot_error_" + tag] = repr(e)
                 then()
 
+            def _screen(tag):
+                try:
+                    q = w.a_viewer.quick
+                    w.activateWindow()
+                    w.raise_()
+                    tl = q.mapToGlobal(q.rect().topLeft())
+                    img = app.primaryScreen().grabWindow(0, tl.x(), tl.y(), q.width(), q.height())
+                    img.save(shot + "_screen_" + tag + ".png")
+                except Exception as e:
+                    data["screen_error_" + tag] = repr(e)
+
+            def _drag():
+                from PySide6.QtGui import QMouseEvent
+                from PySide6.QtCore import QPointF, QEvent
+                q = w.a_viewer.quick
+                _screen("before")
+                c = QPointF(q.width() / 2, q.height() / 2)
+                yaw0 = w.a_viewer.get("yaw")
+
+                def ev(kind, pt, btns):
+                    return QMouseEvent(kind, pt, q.mapToGlobal(pt), Qt.LeftButton, btns, Qt.NoModifier)
+                app.sendEvent(q, ev(QEvent.MouseButtonPress, c, Qt.LeftButton))
+                for i in range(1, 21):
+                    app.sendEvent(q, ev(QEvent.MouseMove, QPointF(c.x() - i * 10, c.y()), Qt.LeftButton))
+                app.sendEvent(q, ev(QEvent.MouseButtonRelease, QPointF(c.x() - 200, c.y()), Qt.NoButton))
+                data["drag_yaw_before"] = yaw0
+                data["drag_yaw_after"] = w.a_viewer.get("yaw")
+                QTimer.singleShot(1500, lambda: (_screen("after"), _turn()))
+
             def _turn():
                 w.a_viewer.set(yaw=145.0, pitch=20.0)
                 w._pv_refit()
                 QTimer.singleShot(2500, lambda: _shot("back", _finish))
 
-            QTimer.singleShot(5000, lambda: _shot("front", _turn))
+            QTimer.singleShot(5000, lambda: _shot("front", _drag))
         QTimer.singleShot(1500, _selftest)
     sys.exit(app.exec())
 
