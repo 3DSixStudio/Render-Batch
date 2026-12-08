@@ -45,6 +45,41 @@ a = Analysis(
     excludes=excludes,
     noarchive=False,
 )
+# ---- prune: the QML hook ships every Qt Quick module (WebEngine alone is ~200 MB).
+# Keep only what the 3D preview needs: QtQml, core QtQuick and QtQuick3D.
+import re
+_DROP = re.compile(r"WebEngine|WebView|WebChannel|WebSockets|Qt6Pdf|QtPdf|QuickControls2|QuickDialogs2|"
+                   r"QuickTemplates2|Qt6Graphs|LabsStyleKit|Quick3DPhysics|Quick3DXr|SpatialAudio|Multimedia|"
+                   r"Positioning|Location|Charts|DataVisualization|VirtualKeyboard|Sensors|Scxml|StateMachine|"
+                   r"Qt6Test|QuickTest|RemoteObjects|Designer|Qt6Help|Qt6Sql|Bluetooth|Nfc|SerialPort|SerialBus|"
+                   r"TextToSpeech|Qt63D|Qt3D|Quick3DPhysics|QtQuickEffectMaker|Qt6Lottie|LabsLottie", re.I)
+_QML_KEEP_DIRS = ("QtQml/", "QtQuick3D/")
+_QML_DROP_SUB = ("QtQuick3D/Physics", "QtQuick3D/Xr", "QtQuick3D/SpatialAudio", "QtQuick3D/Particles3D",
+                 "QtQuick3D/ParticleEffects", "QtQuick3D/Effects", "QtQuick3D/Helpers")
+
+
+def _keep(dest):
+    d = dest.replace("\\", "/")
+    if _DROP.search(os.path.basename(d)) or _DROP.search(d):
+        return False
+    i = d.find("PySide6/qml/")
+    if i < 0:
+        return True
+    rest = d[i + len("PySide6/qml/"):]
+    if "/" not in rest:
+        return True
+    if rest.startswith("QtQuick/"):
+        return rest.count("/") == 1 or rest.startswith(("QtQuick/Window/", "QtQuick/Shapes/"))
+    if rest.startswith(_QML_DROP_SUB):
+        return False
+    return rest.startswith(_QML_KEEP_DIRS)
+
+
+_before = len(a.binaries) + len(a.datas)
+a.binaries = [b for b in a.binaries if _keep(b[0])]
+a.datas = [d for d in a.datas if _keep(d[0])]
+print(f"pruned {_before - len(a.binaries) - len(a.datas)} Qt files")
+
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
