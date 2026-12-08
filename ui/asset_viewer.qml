@@ -25,14 +25,18 @@ Rectangle {
     property bool busy: false
     property int loadStatus: model.status
 
-    readonly property real pad: 18
-    readonly property real fw: Math.max(10, Math.min(width - 2 * pad, (height - 2 * pad) * frameAspect))
+    readonly property real pad: 14
+    readonly property real bottomBar: 24
+    readonly property real fw: Math.max(10, Math.min(width - 2 * pad, (height - 2 * pad - bottomBar) * frameAspect))
     readonly property real fh: fw / frameAspect
     readonly property real frameScale: 1.0 / zoom
 
     View3D {
         id: view
-        anchors.fill: parent
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        height: parent.height - root.bottomBar
         visible: root.source != "" && model.status === RuntimeLoader.Success
         environment: SceneEnvironment {
             backgroundMode: SceneEnvironment.Transparent
@@ -51,7 +55,7 @@ Rectangle {
                     id: cam
                     z: root.dist * root.zoom
                     fieldOfViewOrientation: PerspectiveCamera.Vertical
-                    fieldOfView: 2 * Math.atan(root.tanV * root.height / Math.max(1, root.fh)) * 180 / Math.PI
+                    fieldOfView: 2 * Math.atan(root.tanV * view.height / Math.max(1, root.fh)) * 180 / Math.PI
                     clipNear: Math.max(root.dist * 0.002, 0.0001)
                     clipFar: root.dist * 40 + 10
                 }
@@ -76,11 +80,12 @@ Rectangle {
         width: root.fw * root.frameScale
         height: root.fh * root.frameScale
         anchors.centerIn: parent
+        anchors.verticalCenterOffset: -root.bottomBar / 2
     }
-    Rectangle { visible: view.visible; color: "#33121a2c"; x: 0; y: 0; width: root.width; height: Math.max(0, frameBox.y) }
-    Rectangle { visible: view.visible; color: "#33121a2c"; x: 0; y: frameBox.y + frameBox.height; width: root.width; height: Math.max(0, root.height - y) }
-    Rectangle { visible: view.visible; color: "#33121a2c"; x: 0; y: Math.max(0, frameBox.y); width: Math.max(0, frameBox.x); height: Math.min(root.height, frameBox.height) }
-    Rectangle { visible: view.visible; color: "#33121a2c"; x: frameBox.x + frameBox.width; y: Math.max(0, frameBox.y); width: Math.max(0, root.width - x); height: Math.min(root.height, frameBox.height) }
+    Rectangle { visible: view.visible; color: "#1f121a2c"; x: 0; y: 0; width: root.width; height: Math.max(0, frameBox.y) }
+    Rectangle { visible: view.visible; color: "#1f121a2c"; x: 0; y: frameBox.y + frameBox.height; width: root.width; height: Math.max(0, view.height - y) }
+    Rectangle { visible: view.visible; color: "#1f121a2c"; x: 0; y: Math.max(0, frameBox.y); width: Math.max(0, frameBox.x); height: Math.min(root.height, frameBox.height) }
+    Rectangle { visible: view.visible; color: "#1f121a2c"; x: frameBox.x + frameBox.width; y: Math.max(0, frameBox.y); width: Math.max(0, root.width - x); height: Math.min(root.height, frameBox.height) }
     Canvas {
         id: dash
         visible: view.visible
@@ -125,7 +130,7 @@ Rectangle {
         visible: view.visible
         color: "#9aa2b4"
         font.pixelSize: 11
-        text: "Drag: rotate  ·  Wheel: zoom  ·  Double-click: zoom 1"
+        text: "Drag to rotate · wheel to zoom"
     }
 
     MouseArea {

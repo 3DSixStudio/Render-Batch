@@ -1738,6 +1738,11 @@ class MainWindow(QMainWindow):
         self.a_btn_3d.setChecked(three_d)
         self.a_btn_lastimg.setChecked(not three_d)
         self.a_pv_bar.setVisible(three_d)
+        if three_d:
+            rel = getattr(self, "pv_rel", None)
+            self.a_lbl_img.setText(f"3D preview  ·  {self._elide(rel, 40)}" if rel else "3D preview")
+        else:
+            self.a_lbl_img.setText(getattr(self, "a_last_caption", "") or "Last finished image")
         if three_d and not auto:
             self._pv_schedule(0)
 
@@ -1919,6 +1924,8 @@ class MainWindow(QMainWindow):
         self.a_viewer.set(busy=False, yaw=yaw, pitch=pitch, zoom=1.0, frameAspect=aspect,
                           tanV=asset_tan_v(aspect))
         self._pv_refit()
+        if self.a_view_stack.currentIndex() == 0:
+            self.a_lbl_img.setText(f"3D preview  ·  {self._elide(rel, 40)}  ·  {meta.get('kind', '')}")
         url = QUrl.fromLocalFile(meta["glb"])
         if self.a_viewer.get("source") != url:
             self.a_viewer.set(source=url)
@@ -2274,7 +2281,8 @@ class MainWindow(QMainWindow):
         self.a_last_image = path
         self.a_img.set_image(pm)
         self.a_img.setToolTip(path)
-        self.a_lbl_img.setText(self._elide(os.path.basename(path), 30) + f"  ·  {pm.width()}×{pm.height()}")
+        self.a_last_caption = self._elide(os.path.basename(path), 30) + f"  ·  {pm.width()}×{pm.height()}"
+        self.a_lbl_img.setText(self.a_last_caption)
 
     def _asset_remove_test_folder(self):
         """After a real render, the _Test folder (made by 'Test 1 file') is no longer needed."""
