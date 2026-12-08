@@ -8,7 +8,8 @@ fit the camera so the whole asset is inside the frame, render a PNG.
     blender --background --python asset_render_core.py --python-exit-code 1 -- \
         --jobs jobs.json --output D:/renders [--view three_quarter|front] [--gpu] ...
 
-jobs.json = [{"key": "...", "path": "D:/assets/Boy-Loop-Idle.fbx", "name": "Boy"}, ...]
+jobs.json = [{"key": "...", "path": "D:/assets/Boy-Loop-Idle.fbx", "name": "Boy",
+              "turn": 0, "azimuth": -35.0, "elevation": 20.0}, ...]   (turn / azimuth / elevation optional)
 Progress lines start with "@@SCS " (JSON), same protocol as scs_render_core.py.
 """
 
@@ -453,6 +454,10 @@ def main():
             # "turn": the asset faces the wrong way in its FBX (e.g. a backpack showing its straps).
             # Turning the asset by T around Z == moving camera + lights by -T, so the rig/animation
             # in the file is never touched.
+            # an angle picked in the app's 3D preview replaces the preset for this file
+            if job.get("azimuth") is not None and job.get("elevation") is not None:
+                view["azimuth"] = float(job["azimuth"])
+                view["elevation"] = float(job["elevation"])
             turn = int(job.get("turn", 0) or 0) % 360
             if turn:
                 view["azimuth"] = view["azimuth"] - turn

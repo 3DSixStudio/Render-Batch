@@ -13,8 +13,10 @@ import time
 import shutil
 import tempfile
 import subprocess
+import hashlib
+import math
 
-from PySide6.QtCore import (Qt, QThread, Signal, QProcess, QProcessEnvironment, QTimer, QUrl,
+from PySide6.QtCore import (Qt, QThread, Signal, Slot, QObject, QProcess, QProcessEnvironment, QTimer, QUrl,
                             QRectF, QSize, QByteArray)
 from PySide6.QtGui import (QPixmap, QDesktopServices, QColor, QBrush, QIcon, QPainter, QPen,
                            QConicalGradient, QFont, QImage)
@@ -34,6 +36,9 @@ APP_DIR = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path
 RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)          # bundled data (core scripts, ui, version.txt)
 CORE_SCRIPT = os.path.join(RES_DIR, "scs_render_core.py")
 ASSET_CORE = os.path.join(RES_DIR, "asset_render_core.py")
+ASSET_PREVIEW = os.path.join(RES_DIR, "asset_preview_export.py")
+ASSET_VIEWER_QML = os.path.join(RES_DIR, "ui", "asset_viewer.qml")
+PREVIEW_CACHE = os.path.join(tempfile.gettempdir(), "RenderBatch_preview")
 APP_NAME = "Render Batch"
 APP_AUTHOR = "Hari"
 DEFAULT_RES = {"Scs": (2796, 2048), "Icon": (2048, 2048)}
@@ -525,6 +530,180 @@ class UpdateInstallThread(QThread):
 # ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Asset Render: default camera angles + camera-fit maths
+# (keep in sync with VIEWS / fit_camera in asset_render_core.py)
+# ---------------------------------------------------------------------------
+ASSET_VIEWS = {
+    "object": {"three_quarter": (-35.0, 20.0), "front": (0.0, 8.0)},
+    "skin": {"three_quarter": (-22.0, 6.0), "front": (0.0, 4.0)},
+}
+ASSET_FOCAL = 50.0
+ASSET_SENSOR = 36.0
+
+
+def norm_angle(a):
+    a = float(a) % 360.0
+    return a - 360.0 if a > 180.0 else a
+
+
+def _v_sub(a, b):
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _v_dot(a, b):
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _v_norm(a):
+    ln = math.sqrt(_v_dot(a, a)) or 1.0
+    return (a[0] / ln, a[1] / ln, a[2] / ln)
+
+
+def asset_direction(az, el):
+    a, e = math.radians(az), math.radians(el)
+    return _v_norm((math.sin(a) * math.cos(e), -math.cos(a) * math.cos(e), math.sin(e)))
+
+
+def asset_tan_v(aspect):
+    """tan(half vertical fov) of the render camera (sensor_fit AUTO, full frame)."""
+    t = (ASSET_SENSOR / 2.0) / ASSET_FOCAL
+    return t / aspect if aspect >= 1 else t
+
+
+def asset_fit(pts, az, el, margin_pct, aspect):
+    """Same maths as fit_camera() in asset_render_core.py, Blender coordinates (Z up).
+    Returns (target, distance)."""
+    d_dir = asset_direction(az, el)
+    fwd = (-d_dir[0], -d_dir[1], -d_dir[2])
+    right = (fwd[1] * 1 - fwd[2] * 0, fwd[2] * 0 - fwd[0] * 1, 0.0)    # fwd x (0,0,1)
+    if math.sqrt(_v_dot(right, right)) < 1e-6:
+        right = (1.0, 0.0, 0.0)
+    right = _v_norm(right)
+    up = _v_norm((right[1] * fwd[2] - right[2] * fwd[1],
+                  right[2] * fwd[0] - right[0] * fwd[2],
+                  right[0] * fwd[1] - right[1] * fwd[0]))
+    lo = [min(p[i] for p in pts) for i in range(3)]
+    hi = [max(p[i] for p in pts) for i in range(3)]
+    center = tuple((lo[i] + hi[i]) / 2 for i in range(3))
+    size = max(math.sqrt(sum((hi[i] - lo[i]) ** 2 for i in range(3))), 1e-4)
+    fov_big = 2 * math.atan(ASSET_SENSOR / (2 * ASSET_FOCAL))
+    if aspect >= 1:
+        tan_h = math.tan(fov_big / 2)
+        tan_v = tan_h / aspect
+    else:
+        tan_v = math.tan(fov_big / 2)
+        tan_h = tan_v * aspect
+    k = max(0.05, 1.0 - 2 * margin_pct / 100.0)
+    tan_h *= k
+    tan_v *= k
+    target = center
+    dist = size
+    for _ in range(4):
+        rel = [_v_sub(p, target) for p in pts]
+        proj = [(_v_dot(v, right), _v_dot(v, up), _v_dot(v, fwd)) for v in rel]
+        need = 0.0
+        for x, y, z in proj:
+            need = max(need, abs(x) / tan_h - z, abs(y) / tan_v - z)
+        dist = max(need, size * 0.05)
+        xs, ys = [], []
+        for x, y, z in proj:
+            depth = dist + z
+            if depth <= 1e-6:
+                continue
+            xs.append(x / depth)
+            ys.append(y / depth)
+        if not xs:
+            break
+        cx = (min(xs) + max(xs)) / 2
+        cy = (min(ys) + max(ys)) / 2
+        if abs(cx) < 1e-4 and abs(cy) < 1e-4:
+            break
+        target = tuple(target[i] + right[i] * (cx * dist) + up[i] * (cy * dist) for i in range(3))
+    return target, dist
+
+
+class _ViewerBridge(QObject):
+    angleEdited = Signal(float, float)
+
+    @Slot(float, float)
+    def angle(self, yaw, pitch):
+        self.angleEdited.emit(yaw, pitch)
+
+
+class AssetViewer(QWidget):
+    """3D preview of one asset (Qt Quick 3D). Created lazily; if Qt Quick 3D is missing the
+    widget shows a message instead and the rest of the app keeps working."""
+
+    angleEdited = Signal(float, float)
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumSize(200, 150)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.lay = QVBoxLayout(self)
+        self.lay.setContentsMargins(0, 0, 0, 0)
+        self.quick = None
+        self.root = None
+        self.error = ""
+        self.bridge = _ViewerBridge()
+        self.bridge.angleEdited.connect(self.angleEdited)
+        self._placeholder = QLabel("3D preview")
+        self._placeholder.setAlignment(Qt.AlignCenter)
+        self._placeholder.setObjectName("sub")
+        self.lay.addWidget(self._placeholder)
+
+    def ensure(self):
+        """Create the Qt Quick 3D view. Returns True when it is usable."""
+        if self.root is not None:
+            return True
+        if self.error:
+            return False
+        try:
+            from PySide6.QtQuickWidgets import QQuickWidget
+            import PySide6.QtQuick3D  # noqa: F401  (makes sure the module is shipped)
+            if not os.path.isfile(ASSET_VIEWER_QML):
+                raise RuntimeError(f"missing {ASSET_VIEWER_QML}")
+            q = QQuickWidget(self)
+            q.setResizeMode(QQuickWidget.SizeRootObjectToView)
+            q.rootContext().setContextProperty("bridge", self.bridge)
+            q.setClearColor(QColor("#f3f5fa"))
+            q.setSource(QUrl.fromLocalFile(ASSET_VIEWER_QML))
+            if q.status() == QQuickWidget.Error or q.rootObject() is None:
+                raise RuntimeError("; ".join(e.toString() for e in q.errors()) or "QML did not load")
+            self.quick = q
+            self.root = q.rootObject()
+            self._placeholder.hide()
+            self.lay.addWidget(q)
+            return True
+        except Exception as e:
+            self.error = str(e) or e.__class__.__name__
+            self._placeholder.setText("3D preview is not available on this PC.\n" + self.error)
+            self._placeholder.setWordWrap(True)
+            print("3D preview unavailable:", self.error)
+            return False
+
+    def set(self, **props):
+        if not self.ensure():
+            return
+        for k, v in props.items():
+            self.root.setProperty(k, v)
+
+    def get(self, name, default=None):
+        if self.root is None:
+            return default
+        v = self.root.property(name)
+        return default if v is None else v
+
+    def show_message(self, text, busy=False):
+        if not self.ensure():
+            return
+        self.root.setProperty("busy", busy)
+        self.root.setProperty("message", text)
+        self.root.setProperty("source", QUrl())
+
+
 class MainWindow(QMainWindow):
     RE_SAMPLE = re.compile(r"Sample (\d+)/(\d+)")
     RE_REMAIN = re.compile(r"Remaining:\s*([\d:.]+)")
@@ -1291,23 +1470,26 @@ class MainWindow(QMainWindow):
         c3.head.addWidget(self._btn("None", lambda: self.asset_check_all(False), "pill"))
         self.a_tree = QTreeWidget()
         self.a_tree.setRootIsDecorated(False)
-        self.a_tree.setHeaderLabels(["FBX file", "Image name", "Turn", "Status"])
+        self.a_tree.setHeaderLabels(["FBX file", "Image name", "Angle", "Status"])
         self.a_tree.setAlternatingRowColors(True)
         self.a_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.a_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
         self.a_tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.a_tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.a_tree.header().setSectionResizeMode(3, QHeaderView.ResizeToContents)
-        self.a_tree.headerItem().setToolTip(2, "Turn the asset before rendering (fixes assets that show their back).\n"
-                                               "Click the cell to flip 0° ↔ 180°, right-click for 90° / 270°.")
+        self.a_tree.headerItem().setToolTip(2, "Camera angle for this file.\n"
+                                               "Default = Camera angle / Camera height of the Render Options.\n"
+                                               "Click the cell to flip the asset 180°, right-click for more.\n"
+                                               "Pick any angle in the 3D preview → Use for this file.")
         self.a_tree.itemChanged.connect(lambda *_: self._asset_count())
         self.a_tree.itemDoubleClicked.connect(self._asset_open_item)
         self.a_tree.itemClicked.connect(self._asset_item_clicked)
         self.a_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.a_tree.customContextMenuRequested.connect(self._asset_turn_menu)
+        self.a_tree.currentItemChanged.connect(lambda *_: self._pv_schedule())
         c3.lay.addWidget(self.a_tree, 1)
-        turn_note = QLabel("An asset faces the wrong way? Click its Turn cell (0° ↔ 180°) or select several, "
-                           "right-click → Turn. Saved per file.")
+        turn_note = QLabel("Select a file to see it in 3D in the Preview, rotate it and press “Use for this file” "
+                           "or “Apply to ticked”. Click the Angle cell to flip an asset 180°. Saved per file.")
         turn_note.setObjectName("sub")
         turn_note.setWordWrap(True)
         c3.lay.addWidget(turn_note)
@@ -1321,6 +1503,7 @@ class MainWindow(QMainWindow):
         self.a_bar, self.a_lbl_time, self.a_img, self.a_lbl_img = p["bar"], p["time"], p["img"], p["cap"]
         self.a_log, self.a_chk_verbose = p["log"], p["verbose"]
         self.a_img.mousePressEvent = lambda e: self._asset_open_path(self.a_last_image)
+        self._asset_build_viewer(p)
         row2.addWidget(p["log_card"], 6)
         row2.addWidget(p["card"], 9)
         pv.addLayout(row2, 1)
@@ -1374,32 +1557,78 @@ class MainWindow(QMainWindow):
         un = [k for k, it in self.a_items.items() if it.checkState(0) != Qt.Checked]
         self.settings.setdefault("asset_unchecked", {})[self._asset_key_dir] = un
 
-    # ---- per-file turn (asset facing the wrong way)
+    # ---- per-file camera angle
+    # Each file has either a "turn" (0/90/180/270, relative to the default angle) or its own
+    # absolute angle (azimuth, elevation) picked in the 3D preview. Setting one clears the other.
     def _asset_turn_of(self, it):
         try:
             return int(it.data(2, Qt.UserRole) or 0) % 360
         except (TypeError, ValueError):
             return 0
 
-    def _asset_set_turn(self, it, deg):
-        deg = int(deg) % 360
+    def _asset_angle_of(self, it):
+        a = it.data(2, Qt.UserRole + 1)
+        if isinstance(a, (list, tuple)) and len(a) == 2:
+            try:
+                return float(a[0]), float(a[1])
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _asset_set_pose(self, it, turn=0, angle=None, save=True):
+        turn = int(turn) % 360
+        if angle is not None:
+            angle = (round(norm_angle(angle[0]), 1), round(max(-80.0, min(89.0, float(angle[1]))), 1))
+            turn = 0
         self.a_tree.blockSignals(True)
-        it.setData(2, Qt.UserRole, deg)
-        it.setText(2, f"{deg}°")
-        it.setForeground(2, QBrush(C_RENDERING if deg else C_DIM))
+        it.setData(2, Qt.UserRole, turn)
+        it.setData(2, Qt.UserRole + 1, list(angle) if angle else None)
+        if angle:
+            it.setText(2, f"{angle[0]:.0f}° / {angle[1]:.0f}°")
+            it.setForeground(2, QBrush(C_PART))
+        elif turn:
+            it.setText(2, f"Turn {turn}°")
+            it.setForeground(2, QBrush(C_RENDERING))
+        else:
+            it.setText(2, "Default")
+            it.setForeground(2, QBrush(C_DIM))
         it.setTextAlignment(2, Qt.AlignCenter)
         self.a_tree.blockSignals(False)
-        turns = self.settings.setdefault("asset_turn", {}).setdefault(self._asset_key_dir, {})
+        if not save:
+            return
         key = it.data(0, Qt.UserRole)
-        if deg:
-            turns[key] = deg
+        turns = self.settings.setdefault("asset_turn", {}).setdefault(self._asset_key_dir, {})
+        angles = self.settings.setdefault("asset_angle", {}).setdefault(self._asset_key_dir, {})
+        if turn:
+            turns[key] = turn
         else:
             turns.pop(key, None)
+        if angle:
+            angles[key] = list(angle)
+        else:
+            angles.pop(key, None)
+
+    def _asset_angle_job(self, it):
+        ang = self._asset_angle_of(it)
+        return {"azimuth": ang[0], "elevation": ang[1]} if ang else {}
+
+    def _asset_set_turn(self, it, deg):
+        self._asset_set_pose(it, turn=deg)
+
+    def _asset_rotate(self, it, delta):
+        """Turn the asset by delta degrees (180 = show the other side)."""
+        ang = self._asset_angle_of(it)
+        if ang:
+            # turning the asset by T == moving the camera by -T
+            self._asset_set_pose(it, angle=(ang[0] - delta, ang[1]))
+        else:
+            self._asset_set_pose(it, turn=self._asset_turn_of(it) + delta)
 
     def _asset_item_clicked(self, it, col):
         if col == 2 and not self._busy():
-            self._asset_set_turn(it, 0 if self._asset_turn_of(it) else 180)
+            self._asset_rotate(it, 180)
             save_settings(self._collect_settings())
+            self._pv_after_pose_change(it)
 
     def _asset_turn_menu(self, pos):
         it = self.a_tree.itemAt(pos)
@@ -1412,18 +1641,363 @@ class MainWindow(QMainWindow):
             sel = [it]
         menu = QMenu(self)
         n = len(sel)
-        head = menu.addAction(f"Turn {n} file(s)" if n > 1 else "Turn this asset")
+        head = menu.addAction(f"Angle of {n} file(s)" if n > 1 else "Angle of this asset")
         head.setEnabled(False)
         menu.addSeparator()
         acts = {}
-        for deg, text in ((0, "0°  (as in the FBX)"), (90, "90°  (left side)"),
-                          (180, "180°  (show the back side)"), (270, "270°  (right side)")):
-            acts[menu.addAction(text)] = deg
+        for key, text in (("flip", "Flip 180°  (show the other side)"), ("left", "Turn +90°"),
+                          ("right", "Turn −90°"), ("reset", "Back to default")):
+            acts[menu.addAction(text)] = key
+        pv_angle = self._pv_current_angle()
+        if pv_angle is not None:
+            menu.addSeparator()
+            acts[menu.addAction(f"Use the 3D preview angle ({pv_angle[0]:.0f}° / {pv_angle[1]:.0f}°)")] = "pv"
         chosen = menu.exec(self.a_tree.viewport().mapToGlobal(pos))
-        if chosen in acts:
-            for i in sel:
-                self._asset_set_turn(i, acts[chosen])
-            save_settings(self._collect_settings())
+        if chosen not in acts:
+            return
+        what = acts[chosen]
+        for i in sel:
+            if what == "flip":
+                self._asset_rotate(i, 180)
+            elif what == "left":
+                self._asset_rotate(i, 90)
+            elif what == "right":
+                self._asset_rotate(i, -90)
+            elif what == "reset":
+                self._asset_set_pose(i)
+            elif what == "pv":
+                self._asset_set_pose(i, angle=pv_angle)
+        save_settings(self._collect_settings())
+        cur = self.a_tree.currentItem()
+        if cur in sel:
+            self._pv_after_pose_change(cur)
+
+    # ================================================================== 3D preview
+    def _asset_build_viewer(self, p):
+        card = p["card"]
+        idx = card.lay.indexOf(self.a_img)
+        card.lay.removeWidget(self.a_img)
+        self.a_view_stack = QStackedWidget()
+        self.a_viewer = AssetViewer()
+        self.a_viewer.angleEdited.connect(self._pv_angle_dragged)
+        self.a_view_stack.addWidget(self.a_viewer)
+        self.a_view_stack.addWidget(self.a_img)
+        card.lay.insertWidget(idx, self.a_view_stack, 1)
+
+        self.a_btn_3d = self._btn("3D view", lambda: self._pv_show(True), "pill")
+        self.a_btn_lastimg = self._btn("Last image", lambda: self._pv_show(False), "pill")
+        for b in (self.a_btn_3d, self.a_btn_lastimg):
+            b.setCheckable(True)
+            card.head.addWidget(b)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        self.a_pv_bar = QWidget()
+        self.a_pv_bar.setLayout(bar)
+        bar.setContentsMargins(0, 0, 0, 0)
+        self.a_btn_pv_reset = self._btn("Reset view", self._pv_reset, "pill")
+        self.a_btn_pv_reset.setToolTip("Back to the angle saved for this file (or the default)")
+        self.a_btn_pv_use = self._btn("Use for this file", self._pv_use_this)
+        self.a_btn_pv_use.setToolTip("Save the current 3D angle for the selected file(s)")
+        self.a_btn_pv_all = self._btn("Apply to ticked", self._pv_apply_ticked)
+        self.a_btn_pv_all.setToolTip("Save the current 3D angle for every ticked file")
+        self.a_btn_pv_clear = self._btn("Default", self._pv_clear, "pill")
+        self.a_btn_pv_clear.setToolTip("Remove the saved angle of the selected file(s): use Camera angle / height")
+        bar.addWidget(self.a_btn_pv_reset)
+        bar.addWidget(self.a_btn_pv_clear)
+        bar.addStretch(1)
+        bar.addWidget(self.a_btn_pv_use)
+        bar.addWidget(self.a_btn_pv_all)
+        card.lay.insertWidget(idx + 1, self.a_pv_bar)
+
+        self.pv_proc = None
+        self.pv_pending = None          # rel of the file waiting for an export
+        self.pv_running_rel = None
+        self.pv_meta = {}               # rel -> {"glb", "kind", "points"}
+        self.pv_rel = None              # file shown in the viewer
+        self.pv_fit_args = None
+        self.pv_timer = QTimer(self)
+        self.pv_timer.setSingleShot(True)
+        self.pv_timer.timeout.connect(self._pv_request_current)
+        self.pv_fit_timer = QTimer(self)
+        self.pv_fit_timer.setSingleShot(True)
+        self.pv_fit_timer.timeout.connect(self._pv_refit)
+        self._pv_show(True, auto=True)
+        self._pv_buttons()
+        self._pv_cleanup_cache()
+        for rb in (self.a_rb_34, self.a_rb_front):
+            rb.toggled.connect(self._pv_options_changed)
+        for sp in (self.a_sp_elev, self.a_sp_margin, self.a_sp_w, self.a_sp_h):
+            sp.valueChanged.connect(self._pv_options_changed)
+        # these change the exported preview itself (asset type / texture filtering)
+        self.a_cmb_kind.currentIndexChanged.connect(lambda *_: self._pv_schedule())
+        self.a_chk_pixel.toggled.connect(lambda *_: self._pv_schedule())
+
+    def _pv_show(self, three_d, auto=False):
+        self.a_view_stack.setCurrentIndex(0 if three_d else 1)
+        self.a_btn_3d.setChecked(three_d)
+        self.a_btn_lastimg.setChecked(not three_d)
+        self.a_pv_bar.setVisible(three_d)
+        if three_d and not auto:
+            self._pv_schedule(0)
+
+    def _pv_buttons(self):
+        ok = self.pv_rel is not None and self.pv_rel in self.pv_meta and not self._busy()
+        for b in (self.a_btn_pv_use, self.a_btn_pv_all, self.a_btn_pv_reset, self.a_btn_pv_clear):
+            b.setEnabled(ok)
+
+    @staticmethod
+    def _pv_cleanup_cache():
+        try:
+            if not os.path.isdir(PREVIEW_CACHE):
+                return
+            old = time.time() - 3 * 86400
+            for f in os.listdir(PREVIEW_CACHE):
+                fp = os.path.join(PREVIEW_CACHE, f)
+                if os.path.isfile(fp) and os.path.getmtime(fp) < old:
+                    os.remove(fp)
+        except Exception:
+            pass
+
+    def _pv_kind_arg(self):
+        return ["auto", "object", "skin"][self.a_cmb_kind.currentIndex()]
+
+    def _pv_smooth(self):
+        return not self.a_chk_pixel.isChecked()
+
+    def _pv_cache_base(self, path):
+        st = os.stat(path)
+        sig = "|".join([os.path.normcase(os.path.abspath(path)), str(st.st_mtime_ns), str(st.st_size),
+                        self._pv_kind_arg(), str(self._pv_smooth()), "v1"])
+        return os.path.join(PREVIEW_CACHE, hashlib.sha1(sig.encode("utf-8")).hexdigest()[:20])
+
+    def _pv_schedule(self, delay=250):
+        if not hasattr(self, "pv_timer"):
+            return
+        self.pv_timer.start(delay)
+
+    def _pv_current_angle(self):
+        if getattr(self, "pv_rel", None) is None or self.pv_rel not in self.pv_meta or self.a_viewer.root is None:
+            return None
+        return float(self.a_viewer.get("yaw", 0.0)), float(self.a_viewer.get("pitch", 0.0))
+
+    def _pv_request_current(self):
+        if self.a_view_stack.currentIndex() != 0:
+            return
+        it = self.a_tree.currentItem()
+        if it is None:
+            self.pv_rel = None
+            self.a_viewer.show_message("Select an FBX file in the list to preview it in 3D")
+            self._pv_buttons()
+            return
+        rel = it.data(0, Qt.UserRole)
+        folder = self.a_ed_dir.text().strip().strip('"')
+        path = os.path.join(folder, rel)
+        if not os.path.isfile(path):
+            return
+        if not self.a_viewer.ensure():
+            return
+        try:
+            base = self._pv_cache_base(path)
+        except OSError:
+            return
+        meta = self._pv_read_meta(base)
+        if meta:
+            self._pv_display(rel, meta)
+            return
+        exe = self.blender_exe()
+        if not exe or not os.path.isfile(exe):
+            self.a_viewer.show_message("Choose blender.exe on the Settings page to see the 3D preview.")
+            return
+        if not os.path.isfile(ASSET_PREVIEW):
+            self.a_viewer.show_message("Missing asset_preview_export.py - please update the app.")
+            return
+        self.pv_rel = rel
+        self.a_viewer.show_message("Loading 3D preview…", busy=True)
+        self._pv_buttons()
+        if self.pv_proc is not None and self.pv_proc.state() != QProcess.NotRunning:
+            self.pv_pending = rel           # start when the current export ends
+            return
+        self._pv_start_export(rel, path, base)
+
+    @staticmethod
+    def _pv_read_meta(base):
+        try:
+            if not os.path.isfile(base + ".glb"):
+                return None
+            with open(base + ".json", "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            if not meta.get("ok") or not meta.get("points"):
+                return None
+            meta["glb"] = base + ".glb"
+            return meta
+        except Exception:
+            return None
+
+    def _pv_start_export(self, rel, path, base):
+        os.makedirs(PREVIEW_CACHE, exist_ok=True)
+        for ext in (".glb", ".json"):
+            try:
+                os.remove(base + ext)
+            except OSError:
+                pass
+        args = ["--background", "--factory-startup", "--python", ASSET_PREVIEW, "--python-exit-code", "1", "--",
+                "--fbx", path, "--out", base, "--kind", self._pv_kind_arg()]
+        if self._pv_smooth():
+            args.append("--smooth-textures")
+        self.pv_running_rel = rel
+        self.pv_running_base = base
+        self.pv_t0 = time.time()
+        self.pv_out = ""
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.readyReadStandardOutput.connect(lambda: self._pv_read(proc))
+        proc.finished.connect(lambda code, status: self._pv_export_done(proc, code))
+        self.pv_proc = proc
+        proc.start(self.blender_exe(), args)
+
+    def _pv_read(self, proc):
+        try:
+            self.pv_out += bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+            self.pv_out = self.pv_out[-8000:]
+        except Exception:
+            pass
+
+    def _pv_export_done(self, proc, code):
+        if proc is not self.pv_proc:
+            return
+        rel, base = self.pv_running_rel, self.pv_running_base
+        self.pv_proc = None
+        meta = self._pv_read_meta(base)
+        if meta:
+            print(f"3D preview ready in {time.time() - self.pv_t0:.1f}s: {rel}")
+        pending, self.pv_pending = self.pv_pending, None
+        if pending and pending != rel:
+            self._pv_request_current()
+            return
+        if self.pv_rel != rel:
+            return
+        if meta:
+            self._pv_display(rel, meta)
+        else:
+            err = ""
+            try:
+                with open(base + ".json", "r", encoding="utf-8") as f:
+                    err = json.load(f).get("error", "")
+            except Exception:
+                tail = [ln for ln in self.pv_out.splitlines() if ln.strip()][-3:]
+                err = " / ".join(tail)
+            self.a_viewer.show_message("Could not make the 3D preview of this file." + (f"\n{err}" if err else ""))
+            self.pv_meta.pop(rel, None)
+            self._pv_buttons()
+
+    def _pv_default_angle(self, kind):
+        view = "front" if self.a_rb_front.isChecked() else "three_quarter"
+        az, el = ASSET_VIEWS.get(kind, ASSET_VIEWS["object"])[view]
+        if self.a_sp_elev.value() != self.a_sp_elev.minimum():
+            el = float(self.a_sp_elev.value())
+        return az, el
+
+    def _pv_file_angle(self, rel):
+        """The angle this file will be rendered with."""
+        it = self.a_items.get(rel)
+        meta = self.pv_meta.get(rel, {})
+        az, el = self._pv_default_angle(meta.get("kind", "object"))
+        if it is None:
+            return az, el
+        ang = self._asset_angle_of(it)
+        if ang:
+            return ang
+        return norm_angle(az - self._asset_turn_of(it)), el
+
+    def _pv_display(self, rel, meta):
+        self.pv_meta[rel] = meta
+        self.pv_rel = rel
+        self.pv_points = [tuple(p) for p in meta["points"]]
+        yaw, pitch = self._pv_file_angle(rel)
+        aspect = self.a_sp_w.value() / float(max(1, self.a_sp_h.value()))
+        self.a_viewer.set(busy=False, yaw=yaw, pitch=pitch, zoom=1.0, frameAspect=aspect,
+                          tanV=asset_tan_v(aspect))
+        self._pv_refit()
+        url = QUrl.fromLocalFile(meta["glb"])
+        if self.a_viewer.get("source") != url:
+            self.a_viewer.set(source=url)
+        self._pv_buttons()
+
+    def _pv_angle_dragged(self, yaw, pitch):
+        if not self.pv_fit_timer.isActive():
+            self.pv_fit_timer.start(30)
+
+    def _pv_refit(self):
+        if self.pv_rel is None or self.pv_rel not in self.pv_meta or self.a_viewer.root is None:
+            return
+        yaw = float(self.a_viewer.get("yaw", 0.0))
+        pitch = float(self.a_viewer.get("pitch", 0.0))
+        aspect = self.a_sp_w.value() / float(max(1, self.a_sp_h.value()))
+        try:
+            t, dist = asset_fit(self.pv_points, yaw, pitch, self.a_sp_margin.value(), aspect)
+        except Exception as e:
+            print("fit error:", e)
+            return
+        from PySide6.QtGui import QVector3D
+        # Blender (x, y, z) Z-up -> glTF / Qt Quick 3D (x, z, -y) Y-up
+        self.a_viewer.set(target=QVector3D(t[0], t[2], -t[1]), dist=float(dist),
+                          frameAspect=aspect, tanV=asset_tan_v(aspect))
+
+    def _pv_after_pose_change(self, it):
+        if it is not None and it.data(0, Qt.UserRole) == self.pv_rel and self.pv_rel in self.pv_meta:
+            self._pv_reset()
+
+    def _pv_options_changed(self, *_):
+        """Camera angle / height / size / margin changed: refresh the preview."""
+        if getattr(self, "pv_rel", None) in getattr(self, "pv_meta", {}):
+            self._pv_reset()
+
+    def _pv_reset(self):
+        if self.pv_rel is None or self.pv_rel not in self.pv_meta:
+            return
+        yaw, pitch = self._pv_file_angle(self.pv_rel)
+        self.a_viewer.set(yaw=yaw, pitch=pitch, zoom=1.0)
+        self._pv_refit()
+
+    def _pv_targets_selected(self):
+        sel = [i for i in self.a_tree.selectedItems()]
+        cur = self.a_items.get(self.pv_rel)
+        if cur is not None and cur not in sel:
+            sel = [cur]
+        return sel
+
+    def _pv_use_this(self):
+        ang = self._pv_current_angle()
+        if ang is None:
+            return
+        for it in self._pv_targets_selected():
+            self._asset_set_pose(it, angle=ang)
+        save_settings(self._collect_settings())
+
+    def _pv_apply_ticked(self):
+        ang = self._pv_current_angle()
+        if ang is None:
+            return
+        ticked = [it for it in self.a_items.values() if it.checkState(0) == Qt.Checked]
+        cur = self.a_items.get(self.pv_rel)
+        if cur is not None and cur not in ticked:
+            ticked.append(cur)
+        if len(ticked) > 1:
+            r = QMessageBox.question(self, APP_NAME, f"Use the angle {ang[0]:.0f}° / {ang[1]:.0f}° "
+                                     f"for {len(ticked)} ticked file(s)?\nTheir own saved angles are replaced.")
+            if r != QMessageBox.Yes:
+                return
+        for it in ticked:
+            self._asset_set_pose(it, angle=ang)
+        save_settings(self._collect_settings())
+        self.a_status.setText(f"Angle {ang[0]:.0f}° / {ang[1]:.0f}° saved for {len(ticked)} file(s).")
+
+    def _pv_clear(self):
+        for it in self._pv_targets_selected():
+            self._asset_set_pose(it)
+        save_settings(self._collect_settings())
+        self._pv_reset()
 
     def asset_scan(self, *_):
         if hasattr(self, "_asset_key_dir"):
@@ -1449,6 +2023,10 @@ class MainWindow(QMainWindow):
 
         unchecked = set(self.settings.get("asset_unchecked", {}).get(self._asset_key_dir, []))
         turns = dict(self.settings.get("asset_turn", {}).get(self._asset_key_dir, {}))
+        angles = dict(self.settings.get("asset_angle", {}).get(self._asset_key_dir, {}))
+        if hasattr(self, "pv_meta"):
+            self.pv_meta = {}
+            self.pv_rel = None
         used = {}
         self.a_tree.blockSignals(True)
         for p in files:
@@ -1468,12 +2046,15 @@ class MainWindow(QMainWindow):
                 it.setForeground(1, QBrush(C_RENDERING))
             self.a_tree.addTopLevelItem(it)
             self.a_items[rel] = it
-            self._asset_set_turn(it, turns.get(rel, 0))
+            ang = angles.get(rel)
+            ang = tuple(ang) if isinstance(ang, (list, tuple)) and len(ang) == 2 else None
+            self._asset_set_pose(it, turn=turns.get(rel, 0), angle=ang, save=False)
             self.a_tree.blockSignals(True)
         self.a_tree.blockSignals(False)
         self._asset_count()
         folder_name = os.path.basename(os.path.normpath(folder)) or folder
         self.a_st_total.set(len(files), f"in {folder_name}")
+        self._pv_schedule()
 
     def asset_check_all(self, state):
         self.a_tree.blockSignals(True)
@@ -1567,14 +2148,14 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, APP_NAME, "There is no FBX file to test. Choose a folder first.")
                 return
             rel = it.data(0, Qt.UserRole)
-            jobs.append({"key": rel, "path": os.path.join(folder, rel), "name": it.data(1, Qt.UserRole),
-                         "turn": self._asset_turn_of(it)})
+            jobs.append(dict({"key": rel, "path": os.path.join(folder, rel), "name": it.data(1, Qt.UserRole),
+                         "turn": self._asset_turn_of(it)}, **self._asset_angle_job(it)))
             out = os.path.join(out, "_Test")
         else:
             for rel, it in self.a_items.items():
                 if it.checkState(0) == Qt.Checked:
-                    jobs.append({"key": rel, "path": os.path.join(folder, rel), "name": it.data(1, Qt.UserRole),
-                                 "turn": self._asset_turn_of(it)})
+                    jobs.append(dict({"key": rel, "path": os.path.join(folder, rel), "name": it.data(1, Qt.UserRole),
+                                 "turn": self._asset_turn_of(it)}, **self._asset_angle_job(it)))
         self.a_is_test = test
         self.a_out_dir = out
         if not jobs:
@@ -2005,6 +2586,10 @@ class MainWindow(QMainWindow):
         self.a_btn_start.setEnabled(not running)
         self.a_btn_test.setEnabled(not running)
         self.a_btn_stop.setEnabled(running)
+        if hasattr(self, "a_pv_bar"):
+            if running and self.proc_mode == "asset":
+                self._pv_show(False, auto=True)
+            self._pv_buttons()
         self.btn_render.setEnabled(not running)
         self.btn_scan.setEnabled(not running)
         self.btn_update.setEnabled(not running)
@@ -2575,12 +3160,52 @@ def main():
         def _selftest():
             data = {"frozen": bool(FROZEN), "version": APP_VERSION, "res_dir": RES_DIR,
                     "core": os.path.isfile(CORE_SCRIPT), "asset_core": os.path.isfile(ASSET_CORE),
+                    "preview_script": os.path.isfile(ASSET_PREVIEW),
                     "icon": os.path.isfile(os.path.join(RES_DIR, "ui", "icon.png")),
                     "check_svg": os.path.isfile(os.path.join(RES_DIR, "ui", "check.svg")),
                     "pages": w.stack.count()}
-            with open(report, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=1)
-            app.quit()
+            try:
+                w.show_page("asset")
+                data["preview3d"] = bool(w.a_viewer.ensure())
+                data["preview3d_error"] = w.a_viewer.error
+            except Exception as e:
+                data["preview3d"] = False
+                data["preview3d_error"] = repr(e)
+
+            def _finish():
+                with open(report, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=1)
+                app.quit()
+
+            # optional: show a test asset and save screenshots (RB_SELFTEST_PREVIEW = cache base path)
+            base = os.environ.get("RB_SELFTEST_PREVIEW")
+            shot = os.environ.get("RB_SELFTEST_SHOT", "")
+            meta = w._pv_read_meta(base) if base and data["preview3d"] else None
+            if not meta:
+                data["preview_loaded"] = None if not base else False
+                _finish()
+                return
+            w.resize(1600, 1000)
+            w._pv_show(True, auto=True)
+            w._pv_display("__selftest__", meta)
+
+            def _shot(tag, then):
+                try:
+                    data["load_status_" + tag] = w.a_viewer.get("loadStatus")
+                    w.a_viewer.quick.grabFramebuffer().save(shot + "_" + tag + ".png")
+                    w.grab().save(shot + "_" + tag + "_window.png")
+                    data["yaw_" + tag] = w.a_viewer.get("yaw")
+                    data["dist_" + tag] = w.a_viewer.get("dist")
+                except Exception as e:
+                    data["shot_error_" + tag] = repr(e)
+                then()
+
+            def _turn():
+                w.a_viewer.set(yaw=145.0, pitch=20.0)
+                w._pv_refit()
+                QTimer.singleShot(2500, lambda: _shot("back", _finish))
+
+            QTimer.singleShot(5000, lambda: _shot("front", _turn))
         QTimer.singleShot(1500, _selftest)
     sys.exit(app.exec())
 
