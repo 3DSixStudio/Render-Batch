@@ -24,7 +24,7 @@ jobs:
           curl -sSL -o blender.zip https://download.blender.org/release/Blender5.0/blender-5.0.0-windows-x64.zip
           7z x -y -oblender blender.zip > /dev/null
           B="$(ls -d $PWD/blender/blender-*/)blender.exe"
-          "$B" -b --factory-startup --python-expr "import bpy,sys;bpy.ops.mesh.primitive_monkey_add();bpy.ops.export_scene.fbx(filepath=sys.argv[-1])" -- "$(cygpath -w $PWD/Monkey.fbx)" > /dev/null
+          "$B" -b --factory-startup --python-expr "import bpy,sys;bpy.ops.wm.read_factory_settings(use_empty=True);bpy.ops.mesh.primitive_monkey_add();bpy.ops.export_scene.fbx(filepath=sys.argv[-1])" -- "$(cygpath -w $PWD/Monkey.fbx)" > /dev/null
           INT="$PWD/dist/RenderBatch/_internal"
           mkdir -p cache
           cd cache
