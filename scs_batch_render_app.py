@@ -1934,9 +1934,11 @@ class MainWindow(QMainWindow):
         self.pv_points = [tuple(p) for p in meta["points"]]
         yaw, pitch = self._pv_file_angle(rel)
         aspect = self.a_sp_w.value() / float(max(1, self.a_sp_h.value()))
-        self.a_viewer.set(busy=False, yaw=yaw, pitch=pitch, zoom=1.0, frameAspect=aspect,
-                          tanV=asset_tan_v(aspect))
+        # new file: jump straight to its framing (no glide from the previous asset)
+        self.a_viewer.set(busy=False, dragging=True, yaw=yaw, pitch=pitch, zoom=1.0, panX=0.0, panY=0.0,
+                          frameAspect=aspect, tanV=asset_tan_v(aspect))
         self._pv_refit()
+        self.a_viewer.set(dragging=False)
         if self.a_view_stack.currentIndex() == 0:
             self.a_lbl_img.setText(f"3D preview  ·  {self._elide(rel, 40)}  ·  {meta.get('kind', '')}")
         url = QUrl.fromLocalFile(meta["glb"])
@@ -1945,8 +1947,9 @@ class MainWindow(QMainWindow):
         self._pv_buttons()
 
     def _pv_angle_dragged(self, yaw, pitch):
+        # called when a tumble ends: re-fit the render frame for the new angle
         if not self.pv_fit_timer.isActive():
-            self.pv_fit_timer.start(30)
+            self.pv_fit_timer.start(0)
 
     def _pv_refit(self):
         if self.pv_rel is None or self.pv_rel not in self.pv_meta or self.a_viewer.root is None:
@@ -1977,7 +1980,7 @@ class MainWindow(QMainWindow):
         if self.pv_rel is None or self.pv_rel not in self.pv_meta:
             return
         yaw, pitch = self._pv_file_angle(self.pv_rel)
-        self.a_viewer.set(yaw=yaw, pitch=pitch, zoom=1.0)
+        self.a_viewer.set(yaw=yaw, pitch=pitch, zoom=1.0, panX=0.0, panY=0.0)
         self._pv_refit()
 
     def _pv_targets_selected(self):
@@ -3240,14 +3243,24 @@ def main():
                 c = QPointF(q.width() / 2, q.height() / 2)
                 yaw0 = w.a_viewer.get("yaw")
 
-                def ev(kind, pt, btns):
-                    return QMouseEvent(kind, pt, q.mapToGlobal(pt), Qt.LeftButton, btns, Qt.NoModifier)
-                app.sendEvent(q, ev(QEvent.MouseButtonPress, c, Qt.LeftButton))
-                for i in range(1, 21):
-                    app.sendEvent(q, ev(QEvent.MouseMove, QPointF(c.x() - i * 10, c.y()), Qt.LeftButton))
-                app.sendEvent(q, ev(QEvent.MouseButtonRelease, QPointF(c.x() - 200, c.y()), Qt.NoButton))
+                def ev(kind, pt, btn, btns, mods=Qt.AltModifier):
+                    return QMouseEvent(kind, pt, q.mapToGlobal(pt), btn, btns, mods)
+
+                def drag(btn, dx, dy):
+                    app.sendEvent(q, ev(QEvent.MouseButtonPress, c, btn, btn))
+                    for i in range(1, 21):
+                        app.sendEvent(q, ev(QEvent.MouseMove, QPointF(c.x() + dx * i / 20, c.y() + dy * i / 20),
+                                            Qt.NoButton, btn))
+                    app.sendEvent(q, ev(QEvent.MouseButtonRelease, QPointF(c.x() + dx, c.y() + dy), btn, Qt.NoButton))
+
+                drag(Qt.LeftButton, -200, 0)            # Alt + left: tumble
                 data["drag_yaw_before"] = yaw0
                 data["drag_yaw_after"] = w.a_viewer.get("yaw")
+                drag(Qt.RightButton, 0, 100)            # Alt + right: dolly
+                data["dolly_zoom_after"] = w.a_viewer.get("zoom")
+                drag(Qt.MiddleButton, 50, 0)            # middle: pan
+                data["pan_x_after"] = w.a_viewer.get("panX")
+                w.a_viewer.root.frameAll()
                 QTimer.singleShot(1500, lambda: (_screen("after"), _turn()))
 
             def _turn():
