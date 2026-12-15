@@ -18,6 +18,19 @@ Rectangle {
     property real dist: 5
     property vector3d target: Qt.vector3d(0, 0, 0)
     property real zoom: 1.0
+    property real panX: 0.0           // view-only pan (world units, camera space)
+    property real panY: 0.0
+    property bool dragging: false
+    // world units per screen pixel at the pivot (for pan / frame offset)
+    readonly property real upp: 2 * dist * zoom * tanV / Math.max(1, fh)
+    focus: true
+    Keys.onPressed: function(e) {
+        if (e.key === Qt.Key_F || e.key === Qt.Key_A || e.key === Qt.Key_Home) { root.frameAll(); e.accepted = true }
+    }
+    function frameAll() { zoom = 1.0; panX = 0; panY = 0 }
+    // target / distance are re-fitted after each rotation: glide there instead of jumping
+    Behavior on dist { enabled: !root.dragging; NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+    Behavior on target { enabled: !root.dragging; Vector3dAnimation { duration: 220; easing.type: Easing.OutCubic } }
     property real tanV: 0.36          // tan(half vertical fov) of the render camera (full frame)
     property real frameAspect: 1.0    // image width / height
     property url source: ""
@@ -53,6 +66,8 @@ Rectangle {
                 eulerRotation.x: -root.pitch
                 PerspectiveCamera {
                     id: cam
+                    x: root.panX
+                    y: root.panY
                     z: root.dist * root.zoom
                     fieldOfViewOrientation: PerspectiveCamera.Vertical
                     fieldOfView: 2 * Math.atan(root.tanV * view.height / Math.max(1, root.fh)) * 180 / Math.PI
@@ -80,7 +95,8 @@ Rectangle {
         width: root.fw * root.frameScale
         height: root.fh * root.frameScale
         anchors.centerIn: parent
-        anchors.verticalCenterOffset: -root.bottomBar / 2
+        anchors.horizontalCenterOffset: -root.panX / root.upp
+        anchors.verticalCenterOffset: -root.bottomBar / 2 + root.panY / root.upp
     }
     Rectangle { visible: view.visible; color: "#1f121a2c"; x: 0; y: 0; width: root.width; height: Math.max(0, frameBox.y) }
     Rectangle { visible: view.visible; color: "#1f121a2c"; x: 0; y: frameBox.y + frameBox.height; width: root.width; height: Math.max(0, view.height - y) }
@@ -123,36 +139,68 @@ Rectangle {
         color: "#4a5368"
         font.pixelSize: 12
         text: "Horizontal " + Math.round(root.yaw) + "°  ·  Height " + Math.round(root.pitch) + "°"
-              + (Math.abs(root.zoom - 1) > 0.01 ? "  ·  zoom (view only)" : "")
+              + ((Math.abs(root.zoom - 1) > 0.01 || root.panX !== 0 || root.panY !== 0) ? "  ·  F = frame" : "")
     }
     Text {
         anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 8
         visible: view.visible
         color: "#9aa2b4"
         font.pixelSize: 11
-        text: "Drag to rotate · wheel to zoom"
+        text: "Alt/Left drag: rotate · Alt+Right drag / wheel: zoom · Middle drag: pan · F: frame"
     }
 
+    // Maya-style navigation:
+    //   Alt + left drag (or plain left drag)  -> tumble around the asset
+    //   Alt + right drag / mouse wheel        -> dolly (view only)
+    //   Alt + middle drag / middle drag       -> track / pan (view only)
+    //   F, A, Home or double-click            -> frame the render again
     MouseArea {
         anchors.fill: parent
         enabled: view.visible
-        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        acceptedButtons: Qt.LeftButton | Qt.MiddleButton | Qt.RightButton
+        hoverEnabled: false
+        preventStealing: true
         property real lx: 0
         property real ly: 0
-        cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
-        onPressed: function(m) { lx = m.x; ly = m.y }
-        onPositionChanged: function(m) {
-            var y = root.yaw - (m.x - lx) * 0.45;
-            while (y > 180) y -= 360;
-            while (y < -180) y += 360;
-            root.yaw = y;
-            root.pitch = Math.max(-80, Math.min(89, root.pitch + (m.y - ly) * 0.35));
+        property int mode: 0            // 1 tumble, 2 dolly, 3 pan
+        cursorShape: mode === 1 ? Qt.ClosedHandCursor : (mode === 2 ? Qt.SizeVerCursor
+                     : (mode === 3 ? Qt.SizeAllCursor : Qt.OpenHandCursor))
+        onPressed: function(m) {
+            root.forceActiveFocus();
             lx = m.x; ly = m.y;
-            bridge.angle(root.yaw, root.pitch);
+            if (m.button === Qt.MiddleButton) mode = 3;
+            else if (m.button === Qt.RightButton) mode = (m.modifiers & Qt.AltModifier) ? 2 : 0;
+            else mode = 1;
+            root.dragging = mode === 1;
         }
+        onPositionChanged: function(m) {
+            var dx = m.x - lx, dy = m.y - ly;
+            lx = m.x; ly = m.y;
+            if (mode === 1) {
+                // 0.5 degree per pixel, like Maya's tumble
+                var y = root.yaw - dx * 0.5;
+                while (y > 180) y -= 360;
+                while (y < -180) y += 360;
+                root.yaw = y;
+                root.pitch = Math.max(-80, Math.min(89, root.pitch + dy * 0.5));
+            } else if (mode === 2) {
+                root.zoom = Math.max(0.15, Math.min(6.0, root.zoom * Math.exp((dy - dx) * 0.006)));
+            } else if (mode === 3) {
+                root.panX -= dx * root.upp;
+                root.panY += dy * root.upp;
+            }
+        }
+        onReleased: function(m) {
+            var was = mode;
+            mode = 0;
+            root.dragging = false;
+            if (was === 1)
+                bridge.angle(root.yaw, root.pitch);     // re-fit the render frame once, at the end
+        }
+        onCanceled: { mode = 0; root.dragging = false; bridge.angle(root.yaw, root.pitch) }
         onWheel: function(w) {
-            root.zoom = Math.max(0.2, Math.min(5.0, root.zoom * (w.angleDelta.y > 0 ? 0.9 : 1.1)));
+            root.zoom = Math.max(0.15, Math.min(6.0, root.zoom * (w.angleDelta.y > 0 ? 0.88 : 1.0 / 0.88)));
         }
-        onDoubleClicked: root.zoom = 1.0
+        onDoubleClicked: root.frameAll()
     }
 }
