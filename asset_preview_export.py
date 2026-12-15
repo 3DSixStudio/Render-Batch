@@ -169,6 +169,7 @@ def main():
         frame = core.pose_frame(objs)
         bpy.context.scene.frame_set(frame)
         core.pixel_textures(objs, args.smooth_textures or kind == "skin")
+        core.standard_materials(objs)
         pts = core.world_points(objs)
         if not pts:
             raise RuntimeError("The FBX has no renderable geometry.")

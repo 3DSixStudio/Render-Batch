@@ -356,6 +356,66 @@ def pixel_textures(objects, smooth):
                     n.interpolation = 'Closest'
 
 
+# Every Principled BSDF of the asset gets the same matte look before rendering
+# (Base Color / textures are kept). Input names differ a little between Blender versions.
+MATERIAL_LOOK = [
+    (("Metallic",), 0.0),
+    (("Roughness",), 0.8),
+    (("IOR",), 1.45),
+    (("Alpha",), 1.0),
+    (("Thin Wall", "Thin Walled"), False),
+    (("Specular IOR Level", "Specular"), 0.0),
+    (("Specular Tint",), (1.0, 1.0, 1.0, 1.0)),
+    (("Anisotropic", "Anisotropy"), 0.0),
+    (("Anisotropic Rotation",), 0.0),
+]
+
+
+def standard_materials(objects):
+    """Metallic 0, Roughness 0.8, IOR 1.45, Alpha 1, Thin Wall off, Multiscatter GGX,
+    Specular IOR Level 0, Specular Tint white, Anisotropy 0, Anisotropic Rotation 0.
+    Inputs driven by a texture/node are disconnected first so the value really applies."""
+    seen = set()
+    n_bsdf = 0
+    for o in objects:
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if not m or m.name in seen or not m.node_tree:
+                continue
+            seen.add(m.name)
+            tree = m.node_tree
+            for node in tree.nodes:
+                if node.type != 'BSDF_PRINCIPLED':
+                    continue
+                n_bsdf += 1
+                try:
+                    node.distribution = 'MULTI_GGX'
+                except Exception:
+                    pass
+                for names, value in MATERIAL_LOOK:
+                    sock = next((node.inputs[nm] for nm in names if nm in node.inputs), None)
+                    if sock is None:
+                        continue
+                    for link in list(sock.links):
+                        tree.links.remove(link)
+                    try:
+                        if isinstance(value, tuple):
+                            n = len(sock.default_value)
+                            sock.default_value = value[:n]
+                        else:
+                            sock.default_value = value
+                    except Exception as e:
+                        print(f"!!! {m.name}: could not set {sock.name}: {e}")
+            # nothing is transparent any more
+            for attr, val in (("surface_render_method", 'DITHERED'), ("blend_method", 'OPAQUE')):
+                try:
+                    setattr(m, attr, val)
+                    break
+                except Exception:
+                    continue
+    return len(seen), n_bsdf
+
+
 def world_points(objects):
     """World-space vertices of everything that renders (with modifiers / armature pose)."""
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -493,6 +553,7 @@ def main():
             scene.frame_set(frame)
             # skins use smooth (linear) textures; sharp pixels are for voxel props
             pixel_textures(objs, args.smooth_textures or kind == "skin")
+            n_mat, n_bsdf = standard_materials(objs)
             pts = world_points(objs)
             if not pts:
                 raise RuntimeError("The FBX has no renderable geometry.")
@@ -501,7 +562,8 @@ def main():
             turn_txt = f", turned {turn}°" if turn else ""
             print(f"    {kind}: {len(objs)} object(s), {n_mesh} renderable, frame {frame}, "
                   f"camera {view['azimuth']:.0f}°/{view['elevation']:.0f}°"
-                  f"{'/roll %.0f°' % view['roll'] if view.get('roll') else ''}{turn_txt}, distance {dist:.3f}")
+                  f"{'/roll %.0f°' % view['roll'] if view.get('roll') else ''}{turn_txt}, distance {dist:.3f}, "
+                  f"{n_mat} material(s) set to the standard look")
             scene.render.filepath = out_path
             bpy.ops.render.render(write_still=True)
             sec = time.time() - start

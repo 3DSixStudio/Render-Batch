@@ -1,0 +1,57 @@
+name: Material test
+on:
+  push:
+    branches: [std-mat]
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        url:
+          - https://download.blender.org/release/Blender4.2/blender-4.2.3-windows-x64.zip
+          - https://download.blender.org/release/Blender5.0/blender-5.0.0-windows-x64.zip
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: |
+          curl -sSL -o b.zip "${{ matrix.url }}"
+          7z x -y -ob b.zip > /dev/null
+          B="$(ls -d $PWD/b/blender-*/)blender.exe"
+          cat > make.py <<'PY'
+          import bpy, sys
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          bpy.ops.mesh.primitive_monkey_add()
+          o = bpy.context.object
+          m = bpy.data.materials.new("Shiny"); m.use_nodes = True
+          nt = m.node_tree; p = nt.nodes["Principled BSDF"]
+          p.inputs["Metallic"].default_value = 1.0
+          p.inputs["Alpha"].default_value = 0.4
+          noise = nt.nodes.new("ShaderNodeTexNoise")
+          nt.links.new(noise.outputs[0], p.inputs["Roughness"])
+          o.data.materials.append(m)
+          bpy.ops.export_scene.fbx(filepath=sys.argv[-1])
+          PY
+          cat > check.py <<'PY'
+          import sys, os, importlib.util, bpy
+          spec = importlib.util.spec_from_file_location("core", os.path.join(os.getcwd(), "asset_render_core.py"))
+          core = importlib.util.module_from_spec(spec); spec.loader.exec_module(core)
+          core.clean_scene()
+          objs = core.import_fbx(sys.argv[-1])
+          print("result", core.standard_materials(objs))
+          for o in objs:
+              for s in o.material_slots:
+                  for n in s.material.node_tree.nodes:
+                      if n.type == 'BSDF_PRINCIPLED':
+                          print("distribution", n.distribution)
+                          for i in n.inputs:
+                              if i.name in ("Metallic","Roughness","IOR","Alpha","Thin Wall","Thin Walled","Specular IOR Level","Specular Tint","Anisotropic","Anisotropic Rotation"):
+                                  v = i.default_value
+                                  try: v = tuple(round(x,3) for x in v)
+                                  except TypeError: v = round(v,3) if isinstance(v,float) else v
+                                  print("   ", i.name, v, "linked" if i.is_linked else "")
+          PY
+          "$B" -b --python make.py -- "$(cygpath -w $PWD/t.fbx)" > /dev/null
+          "$B" -b --python check.py -- "$(cygpath -w $PWD/t.fbx)" 2>&1 | grep -E "result|distribution|^    |!!!|Error"
