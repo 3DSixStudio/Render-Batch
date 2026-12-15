@@ -1,7 +1,8 @@
 // Render Batch - Asset Render 3D preview
-// Camera rig = same angles as asset_render_core.py:
-//   yaw   (azimuth)   0 = looking at the front of the asset, negative = camera on its left
-//   pitch (elevation) degrees above the asset
+// Camera rig: a quaternion (qw, qx, qy, qz) orienting the camera around the asset (glTF / Y-up space).
+// Mouse tumble turns it around the SCREEN axes (trackball): sideways drag spins the asset around the
+// screen's vertical axis, up/down drag around the screen's horizontal axis - whatever way the asset lies.
+// The app converts it to azimuth / elevation / roll for asset_render_core.py.
 // The app computes target + dist with the renderer's camera-fit maths and sets them here,
 // so the dashed frame shows what the final image will contain (at zoom 1).
 import QtQuick
@@ -13,8 +14,49 @@ Rectangle {
     color: "#f3f5fa"
     clip: true
 
-    property real yaw: -35
-    property real pitch: 20
+    property real qw: 1
+    property real qx: 0
+    property real qy: 0
+    property real qz: 0
+    // shown in the corner; the app keeps them in sync (computed from the quaternion)
+    property real yaw: angles()[0]
+    property real pitch: angles()[1]
+    property real roll: angles()[2]
+
+    function qmul(a, b) {      // [w, x, y, z]
+        return [a[0]*b[0] - a[1]*b[1] - a[2]*b[2] - a[3]*b[3],
+                a[0]*b[1] + a[1]*b[0] + a[2]*b[3] - a[3]*b[2],
+                a[0]*b[2] - a[1]*b[3] + a[2]*b[0] + a[3]*b[1],
+                a[0]*b[3] + a[1]*b[2] - a[2]*b[1] + a[3]*b[0]];
+    }
+    function qrot(q, v) {      // rotate vector v by quaternion q
+        var p = qmul(qmul(q, [0, v[0], v[1], v[2]]), [q[0], -q[1], -q[2], -q[3]]);
+        return [p[1], p[2], p[3]];
+    }
+    // turn the camera around its own axis (local X or Y) by deg degrees
+    function turnLocal(ax, ay, az, deg) {
+        var h = deg * Math.PI / 360;
+        var s = Math.sin(h);
+        var q = qmul([qw, qx, qy, qz], [Math.cos(h), ax * s, ay * s, az * s]);
+        var n = Math.sqrt(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]);
+        qw = q[0] / n; qx = q[1] / n; qy = q[2] / n; qz = q[3] / n;
+    }
+    // azimuth / elevation / roll exactly like the app (Blender space: x, -z_gl, y_gl)
+    function angles() {
+        var q = [qw, qx, qy, qz];
+        var b = qrot(q, [0, 0, 1]), u = qrot(q, [0, 1, 0]);
+        var d = [b[0], -b[2], b[1]], up = [u[0], -u[2], u[1]];
+        var el = Math.asin(Math.max(-1, Math.min(1, d[2]))) * 180 / Math.PI;
+        var az = Math.atan2(d[0], -d[1]) * 180 / Math.PI;
+        var f = [-d[0], -d[1], -d[2]];
+        var r0 = [f[1], -f[0], 0];
+        var ln = Math.sqrt(r0[0]*r0[0] + r0[1]*r0[1]);
+        if (ln < 1e-6) r0 = [1, 0, 0]; else r0 = [r0[0] / ln, r0[1] / ln, 0];
+        var u0 = [r0[1]*f[2] - r0[2]*f[1], r0[2]*f[0] - r0[0]*f[2], r0[0]*f[1] - r0[1]*f[0]];
+        var roll = Math.atan2(-(up[0]*r0[0] + up[1]*r0[1] + up[2]*r0[2]),
+                              up[0]*u0[0] + up[1]*u0[1] + up[2]*u0[2]) * 180 / Math.PI;
+        return [az, el, roll];
+    }
     property real dist: 5
     property vector3d target: Qt.vector3d(0, 0, 0)
     property real zoom: 1.0
@@ -60,10 +102,9 @@ Rectangle {
         Node {
             id: rig
             position: root.target
-            eulerRotation.y: root.yaw
+            rotation: Qt.quaternion(root.qw, root.qx, root.qy, root.qz)
             Node {
                 id: pitchNode
-                eulerRotation.x: -root.pitch
                 PerspectiveCamera {
                     id: cam
                     x: root.panX
@@ -139,6 +180,7 @@ Rectangle {
         color: "#4a5368"
         font.pixelSize: 12
         text: "Horizontal " + Math.round(root.yaw) + "°  ·  Height " + Math.round(root.pitch) + "°"
+              + (Math.abs(root.roll) >= 0.5 ? "  ·  Tilt " + Math.round(root.roll) + "°" : "")
               + ((Math.abs(root.zoom - 1) > 0.01 || root.panX !== 0 || root.panY !== 0) ? "  ·  F = frame" : "")
     }
     Text {
@@ -192,15 +234,11 @@ Rectangle {
                     dx = axis === 1 ? tx : 0;       // apply the movement made so far
                     dy = axis === 2 ? ty : 0;
                 }
-                // 0.5 degree per pixel, like Maya's tumble
-                if (axis === 1) {
-                    var y = root.yaw - dx * 0.5;
-                    while (y > 180) y -= 360;
-                    while (y < -180) y += 360;
-                    root.yaw = y;
-                } else {
-                    root.pitch = Math.max(-80, Math.min(89, root.pitch + dy * 0.5));
-                }
+                // 0.5 degree per pixel, around the screen axes
+                if (axis === 1)
+                    root.turnLocal(0, 1, 0, -dx * 0.5);     // spin around the screen's vertical
+                else
+                    root.turnLocal(1, 0, 0, -dy * 0.5);     // tip around the screen's horizontal
             } else if (mode === 2) {
                 root.zoom = Math.max(0.15, Math.min(6.0, root.zoom * Math.exp((dy - dx) * 0.006)));
             } else if (mode === 3) {
@@ -213,9 +251,9 @@ Rectangle {
             mode = 0;
             root.dragging = false;
             if (was === 1)
-                bridge.angle(root.yaw, root.pitch);     // re-fit the render frame once, at the end
+                bridge.view(root.qw, root.qx, root.qy, root.qz);     // re-fit the render frame once, at the end
         }
-        onCanceled: { mode = 0; root.dragging = false; bridge.angle(root.yaw, root.pitch) }
+        onCanceled: { mode = 0; root.dragging = false; bridge.view(root.qw, root.qx, root.qy, root.qz) }
         onWheel: function(w) {
             root.zoom = Math.max(0.15, Math.min(6.0, root.zoom * (w.angleDelta.y > 0 ? 0.88 : 1.0 / 0.88)));
         }

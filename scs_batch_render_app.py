@@ -572,18 +572,85 @@ def asset_tan_v(aspect):
     return t / aspect if aspect >= 1 else t
 
 
-def asset_fit(pts, az, el, margin_pct, aspect):
-    """Same maths as fit_camera() in asset_render_core.py, Blender coordinates (Z up).
-    Returns (target, distance)."""
-    d_dir = asset_direction(az, el)
-    fwd = (-d_dir[0], -d_dir[1], -d_dir[2])
-    right = (fwd[1] * 1 - fwd[2] * 0, fwd[2] * 0 - fwd[0] * 1, 0.0)    # fwd x (0,0,1)
+def asset_basis(az, el, roll=0.0):
+    """(right, up, back) of the render camera - same as camera_basis() in asset_render_core.py."""
+    back = asset_direction(az, el)
+    fwd = (-back[0], -back[1], -back[2])
+    right = (fwd[1], -fwd[0], 0.0)                     # fwd x (0,0,1)
     if math.sqrt(_v_dot(right, right)) < 1e-6:
         right = (1.0, 0.0, 0.0)
     right = _v_norm(right)
     up = _v_norm((right[1] * fwd[2] - right[2] * fwd[1],
                   right[2] * fwd[0] - right[0] * fwd[2],
                   right[0] * fwd[1] - right[1] * fwd[0]))
+    if roll:
+        r = math.radians(roll)
+        c, s_ = math.cos(r), math.sin(r)
+        right, up = (_v_norm(tuple(right[i] * c + up[i] * s_ for i in range(3))),
+                     _v_norm(tuple(up[i] * c - right[i] * s_ for i in range(3))))
+    return right, up, back
+
+
+def _b2g(v):
+    """Blender (x, y, z) Z-up -> glTF / Qt Quick 3D (x, z, -y) Y-up."""
+    return (v[0], v[2], -v[1])
+
+
+def _g2b(v):
+    return (v[0], -v[2], v[1])
+
+
+def view_to_quat(az, el, roll=0.0):
+    """Camera rig quaternion (w, x, y, z) for the 3D preview (glTF space)."""
+    right, up, back = (_b2g(v) for v in asset_basis(az, el, roll))
+    # rotation matrix with columns right, up, back
+    m00, m01, m02 = right[0], up[0], back[0]
+    m10, m11, m12 = right[1], up[1], back[1]
+    m20, m21, m22 = right[2], up[2], back[2]
+    tr = m00 + m11 + m22
+    if tr > 0:
+        k = math.sqrt(tr + 1.0) * 2
+        q = (0.25 * k, (m21 - m12) / k, (m02 - m20) / k, (m10 - m01) / k)
+    elif m00 > m11 and m00 > m22:
+        k = math.sqrt(1.0 + m00 - m11 - m22) * 2
+        q = ((m21 - m12) / k, 0.25 * k, (m01 + m10) / k, (m02 + m20) / k)
+    elif m11 > m22:
+        k = math.sqrt(1.0 + m11 - m00 - m22) * 2
+        q = ((m02 - m20) / k, (m01 + m10) / k, 0.25 * k, (m12 + m21) / k)
+    else:
+        k = math.sqrt(1.0 + m22 - m00 - m11) * 2
+        q = ((m10 - m01) / k, (m02 + m20) / k, (m12 + m21) / k, 0.25 * k)
+    n = math.sqrt(sum(c * c for c in q)) or 1.0
+    return tuple(c / n for c in q)
+
+
+def _q_rot(q, v):
+    w, x, y, z = q
+    # v' = v + 2w (u x v) + 2 u x (u x v), u = (x, y, z)
+    cx = y * v[2] - z * v[1]
+    cy = z * v[0] - x * v[2]
+    cz = x * v[1] - y * v[0]
+    return (v[0] + 2 * (w * cx + y * cz - z * cy),
+            v[1] + 2 * (w * cy + z * cx - x * cz),
+            v[2] + 2 * (w * cz + x * cy - y * cx))
+
+
+def quat_to_view(q):
+    """Inverse of view_to_quat: (azimuth, elevation, roll) in degrees."""
+    back = _g2b(_q_rot(q, (0.0, 0.0, 1.0)))
+    up = _g2b(_q_rot(q, (0.0, 1.0, 0.0)))
+    el = math.degrees(math.asin(max(-1.0, min(1.0, back[2]))))
+    az = math.degrees(math.atan2(back[0], -back[1]))
+    r0, u0, _ = asset_basis(az, el, 0.0)
+    roll = math.degrees(math.atan2(-_v_dot(up, r0), _v_dot(up, u0)))
+    return norm_angle(az), el, norm_angle(roll)
+
+
+def asset_fit(pts, az, el, margin_pct, aspect, roll=0.0):
+    """Same maths as fit_camera() in asset_render_core.py, Blender coordinates (Z up).
+    Returns (target, distance)."""
+    right, up, d_dir = asset_basis(az, el, roll)
+    fwd = (-d_dir[0], -d_dir[1], -d_dir[2])
     lo = [min(p[i] for p in pts) for i in range(3)]
     hi = [max(p[i] for p in pts) for i in range(3)]
     center = tuple((lo[i] + hi[i]) / 2 for i in range(3))
@@ -625,18 +692,18 @@ def asset_fit(pts, az, el, margin_pct, aspect):
 
 
 class _ViewerBridge(QObject):
-    angleEdited = Signal(float, float)
+    viewEdited = Signal()
 
-    @Slot(float, float)
-    def angle(self, yaw, pitch):
-        self.angleEdited.emit(yaw, pitch)
+    @Slot(float, float, float, float)
+    def view(self, qw, qx, qy, qz):
+        self.viewEdited.emit()
 
 
 class AssetViewer(QWidget):
     """3D preview of one asset (Qt Quick 3D). Created lazily; if Qt Quick 3D is missing the
     widget shows a message instead and the rest of the app keeps working."""
 
-    angleEdited = Signal(float, float)
+    viewEdited = Signal()
 
     def __init__(self):
         super().__init__()
@@ -648,7 +715,7 @@ class AssetViewer(QWidget):
         self.root = None
         self.error = ""
         self.bridge = _ViewerBridge()
-        self.bridge.angleEdited.connect(self.angleEdited)
+        self.bridge.viewEdited.connect(self.viewEdited)
         self._placeholder = QLabel("3D preview")
         self._placeholder.setAlignment(Qt.AlignCenter)
         self._placeholder.setObjectName("sub")
@@ -695,6 +762,15 @@ class AssetViewer(QWidget):
             return default
         v = self.root.property(name)
         return default if v is None else v
+
+    def view(self):
+        """Current (azimuth, elevation, roll) of the viewer."""
+        q = tuple(float(self.get(k, d)) for k, d in (("qw", 1.0), ("qx", 0.0), ("qy", 0.0), ("qz", 0.0)))
+        return quat_to_view(q)
+
+    def set_view(self, az, el, roll=0.0, **extra):
+        qw, qx, qy, qz = view_to_quat(az, el, roll)
+        self.set(qw=qw, qx=qx, qy=qy, qz=qz, **extra)
 
     def show_message(self, text, busy=False):
         if not self.ensure():
@@ -1568,9 +1644,9 @@ class MainWindow(QMainWindow):
 
     def _asset_angle_of(self, it):
         a = it.data(2, Qt.UserRole + 1)
-        if isinstance(a, (list, tuple)) and len(a) == 2:
+        if isinstance(a, (list, tuple)) and len(a) in (2, 3):
             try:
-                return float(a[0]), float(a[1])
+                return float(a[0]), float(a[1]), float(a[2]) if len(a) == 3 else 0.0
             except (TypeError, ValueError):
                 return None
         return None
@@ -1578,13 +1654,19 @@ class MainWindow(QMainWindow):
     def _asset_set_pose(self, it, turn=0, angle=None, save=True):
         turn = int(turn) % 360
         if angle is not None:
-            angle = (round(norm_angle(angle[0]), 1), round(max(-80.0, min(89.0, float(angle[1]))), 1))
+            roll = float(angle[2]) if len(angle) > 2 else 0.0
+            angle = (round(norm_angle(angle[0]), 2), round(max(-90.0, min(90.0, float(angle[1]))), 2),
+                     round(norm_angle(roll), 2))
+            if abs(angle[2]) < 0.05:
+                angle = angle[:2] + (0.0,)
             turn = 0
         self.a_tree.blockSignals(True)
         it.setData(2, Qt.UserRole, turn)
         it.setData(2, Qt.UserRole + 1, list(angle) if angle else None)
         if angle:
-            it.setText(2, f"{angle[0]:.0f}° / {angle[1]:.0f}°")
+            it.setText(2, f"{angle[0]:.0f}° / {angle[1]:.0f}°" + (f" / {angle[2]:.0f}°" if angle[2] else ""))
+            it.setToolTip(2, f"Horizontal {angle[0]:.1f}°, height {angle[1]:.1f}°"
+                             + (f", tilt {angle[2]:.1f}°" if angle[2] else ""))
             it.setForeground(2, QBrush(C_PART))
         elif turn:
             it.setText(2, f"Turn {turn}°")
@@ -1610,7 +1692,7 @@ class MainWindow(QMainWindow):
 
     def _asset_angle_job(self, it):
         ang = self._asset_angle_of(it)
-        return {"azimuth": ang[0], "elevation": ang[1]} if ang else {}
+        return {"azimuth": ang[0], "elevation": ang[1], "roll": ang[2]} if ang else {}
 
     def _asset_set_turn(self, it, deg):
         self._asset_set_pose(it, turn=deg)
@@ -1620,7 +1702,7 @@ class MainWindow(QMainWindow):
         ang = self._asset_angle_of(it)
         if ang:
             # turning the asset by T == moving the camera by -T
-            self._asset_set_pose(it, angle=(ang[0] - delta, ang[1]))
+            self._asset_set_pose(it, angle=(ang[0] - delta, ang[1], ang[2]))
         else:
             self._asset_set_pose(it, turn=self._asset_turn_of(it) + delta)
 
@@ -1683,7 +1765,7 @@ class MainWindow(QMainWindow):
         card.lay.removeWidget(self.a_img)
         self.a_view_stack = QStackedWidget()
         self.a_viewer = AssetViewer()
-        self.a_viewer.angleEdited.connect(self._pv_angle_dragged)
+        self.a_viewer.viewEdited.connect(self._pv_angle_dragged)
         self.a_view_stack.addWidget(self.a_viewer)
         self.a_view_stack.addWidget(self.a_img)
         card.lay.insertWidget(idx, self.a_view_stack, 1)
@@ -1788,7 +1870,7 @@ class MainWindow(QMainWindow):
     def _pv_current_angle(self):
         if getattr(self, "pv_rel", None) is None or self.pv_rel not in self.pv_meta or self.a_viewer.root is None:
             return None
-        return float(self.a_viewer.get("yaw", 0.0)), float(self.a_viewer.get("pitch", 0.0))
+        return self.a_viewer.view()
 
     def _pv_request_current(self):
         if self.a_view_stack.currentIndex() != 0:
@@ -1922,21 +2004,22 @@ class MainWindow(QMainWindow):
         meta = self.pv_meta.get(rel, {})
         az, el = self._pv_default_angle(meta.get("kind", "object"))
         if it is None:
-            return az, el
+            return az, el, 0.0
         ang = self._asset_angle_of(it)
         if ang:
             return ang
-        return norm_angle(az - self._asset_turn_of(it)), el
+        return norm_angle(az - self._asset_turn_of(it)), el, 0.0
 
     def _pv_display(self, rel, meta):
         self.pv_meta[rel] = meta
         self.pv_rel = rel
         self.pv_points = [tuple(p) for p in meta["points"]]
-        yaw, pitch = self._pv_file_angle(rel)
+        az, el, roll = self._pv_file_angle(rel)
         aspect = self.a_sp_w.value() / float(max(1, self.a_sp_h.value()))
         # new file: jump straight to its framing (no glide from the previous asset)
-        self.a_viewer.set(busy=False, dragging=True, yaw=yaw, pitch=pitch, zoom=1.0, panX=0.0, panY=0.0,
-                          frameAspect=aspect, tanV=asset_tan_v(aspect))
+        self.a_viewer.set(busy=False, dragging=True)
+        self.a_viewer.set_view(az, el, roll, zoom=1.0, panX=0.0, panY=0.0,
+                               frameAspect=aspect, tanV=asset_tan_v(aspect))
         self._pv_refit()
         self.a_viewer.set(dragging=False)
         if self.a_view_stack.currentIndex() == 0:
@@ -1946,7 +2029,7 @@ class MainWindow(QMainWindow):
             self.a_viewer.set(source=url)
         self._pv_buttons()
 
-    def _pv_angle_dragged(self, yaw, pitch):
+    def _pv_angle_dragged(self):
         # called when a tumble ends: re-fit the render frame for the new angle
         if not self.pv_fit_timer.isActive():
             self.pv_fit_timer.start(0)
@@ -1954,11 +2037,10 @@ class MainWindow(QMainWindow):
     def _pv_refit(self):
         if self.pv_rel is None or self.pv_rel not in self.pv_meta or self.a_viewer.root is None:
             return
-        yaw = float(self.a_viewer.get("yaw", 0.0))
-        pitch = float(self.a_viewer.get("pitch", 0.0))
+        az, el, roll = self.a_viewer.view()
         aspect = self.a_sp_w.value() / float(max(1, self.a_sp_h.value()))
         try:
-            t, dist = asset_fit(self.pv_points, yaw, pitch, self.a_sp_margin.value(), aspect)
+            t, dist = asset_fit(self.pv_points, az, el, self.a_sp_margin.value(), aspect, roll)
         except Exception as e:
             print("fit error:", e)
             return
@@ -1979,8 +2061,8 @@ class MainWindow(QMainWindow):
     def _pv_reset(self):
         if self.pv_rel is None or self.pv_rel not in self.pv_meta:
             return
-        yaw, pitch = self._pv_file_angle(self.pv_rel)
-        self.a_viewer.set(yaw=yaw, pitch=pitch, zoom=1.0, panX=0.0, panY=0.0)
+        az, el, roll = self._pv_file_angle(self.pv_rel)
+        self.a_viewer.set_view(az, el, roll, zoom=1.0, panX=0.0, panY=0.0)
         self._pv_refit()
 
     def _pv_targets_selected(self):
@@ -2070,7 +2152,7 @@ class MainWindow(QMainWindow):
             self.a_tree.addTopLevelItem(it)
             self.a_items[rel] = it
             ang = angles.get(rel)
-            ang = tuple(ang) if isinstance(ang, (list, tuple)) and len(ang) == 2 else None
+            ang = tuple(ang) if isinstance(ang, (list, tuple)) and len(ang) in (2, 3) else None
             self._asset_set_pose(it, turn=turns.get(rel, 0), angle=ang, save=False)
             self.a_tree.blockSignals(True)
         self.a_tree.blockSignals(False)
@@ -3218,7 +3300,7 @@ def main():
                     data["load_status_" + tag] = w.a_viewer.get("loadStatus")
                     w.a_viewer.quick.grabFramebuffer().save(shot + "_" + tag + ".png")
                     w.grab().save(shot + "_" + tag + "_window.png")
-                    data["yaw_" + tag] = w.a_viewer.get("yaw")
+                    data["view_" + tag] = [round(v, 2) for v in w.a_viewer.view()]
                     data["dist_" + tag] = w.a_viewer.get("dist")
                 except Exception as e:
                     data["shot_error_" + tag] = repr(e)
@@ -3241,8 +3323,7 @@ def main():
                 q = w.a_viewer.quick
                 _screen("before")
                 c = QPointF(q.width() / 2, q.height() / 2)
-                yaw0 = w.a_viewer.get("yaw")
-
+                v0 = w.a_viewer.view()
                 def ev(kind, pt, btn, btns, mods=Qt.AltModifier):
                     return QMouseEvent(kind, pt, q.mapToGlobal(pt), btn, btns, mods)
 
@@ -3253,15 +3334,15 @@ def main():
                                             Qt.NoButton, btn))
                     app.sendEvent(q, ev(QEvent.MouseButtonRelease, QPointF(c.x() + dx, c.y() + dy), btn, Qt.NoButton))
 
-                pitch0 = w.a_viewer.get("pitch")
-                drag(Qt.LeftButton, -200, 30)           # Alt + left, mostly sideways: horizontal only
-                data["drag_yaw_before"] = yaw0
-                data["drag_yaw_after"] = w.a_viewer.get("yaw")
-                data["drag_pitch_unchanged"] = w.a_viewer.get("pitch") == pitch0
-                yaw1 = w.a_viewer.get("yaw")
-                drag(Qt.LeftButton, 25, 60)             # mostly up/down: height only
-                data["drag2_pitch_after"] = w.a_viewer.get("pitch")
-                data["drag2_yaw_unchanged"] = w.a_viewer.get("yaw") == yaw1
+                drag(Qt.LeftButton, -200, 30)           # sideways: spin around the screen's vertical
+                v1 = w.a_viewer.view()
+                data["drag1"] = [round(v, 2) for v in v0] + ["->"] + [round(v, 2) for v in v1]
+                drag(Qt.LeftButton, 25, 60)             # up/down: tip around the screen's horizontal
+                v2 = w.a_viewer.view()
+                data["drag2"] = [round(v, 2) for v in v2]
+                # round trip view -> quaternion -> view
+                rt = quat_to_view(view_to_quat(*v2))
+                data["roundtrip_ok"] = all(abs(norm_angle(a - b)) < 0.01 for a, b in zip(rt, v2))
                 drag(Qt.RightButton, 0, 100)            # Alt + right: dolly
                 data["dolly_zoom_after"] = w.a_viewer.get("zoom")
                 drag(Qt.MiddleButton, 50, 0)            # middle: pan
@@ -3270,7 +3351,7 @@ def main():
                 QTimer.singleShot(1500, lambda: (_screen("after"), _turn()))
 
             def _turn():
-                w.a_viewer.set(yaw=145.0, pitch=20.0)
+                w.a_viewer.set_view(145.0, 20.0, 30.0)
                 w._pv_refit()
                 QTimer.singleShot(2500, lambda: _shot("back", _finish))
 
