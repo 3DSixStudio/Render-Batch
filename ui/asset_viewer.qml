@@ -146,7 +146,7 @@ Rectangle {
         visible: view.visible
         color: "#9aa2b4"
         font.pixelSize: 11
-        text: "Alt/Left drag: rotate · Alt+Right drag / wheel: zoom · Middle drag: pan · F: frame"
+        text: "Alt+Left drag: rotate (sideways or up/down) · Alt+Right / wheel: zoom · Middle: pan · F: frame"
     }
 
     // Maya-style navigation:
@@ -163,11 +163,18 @@ Rectangle {
         property real lx: 0
         property real ly: 0
         property int mode: 0            // 1 tumble, 2 dolly, 3 pan
+        // tumble is locked to the direction of the first few pixels of the drag:
+        // sideways -> only horizontal angle, up/down -> only height. Release to switch.
+        property int axis: 0            // 0 not decided yet, 1 horizontal, 2 vertical
+        property real sx: 0
+        property real sy: 0
         cursorShape: mode === 1 ? Qt.ClosedHandCursor : (mode === 2 ? Qt.SizeVerCursor
                      : (mode === 3 ? Qt.SizeAllCursor : Qt.OpenHandCursor))
         onPressed: function(m) {
             root.forceActiveFocus();
             lx = m.x; ly = m.y;
+            sx = m.x; sy = m.y;
+            axis = 0;
             if (m.button === Qt.MiddleButton) mode = 3;
             else if (m.button === Qt.RightButton) mode = (m.modifiers & Qt.AltModifier) ? 2 : 0;
             else mode = 1;
@@ -177,12 +184,23 @@ Rectangle {
             var dx = m.x - lx, dy = m.y - ly;
             lx = m.x; ly = m.y;
             if (mode === 1) {
+                if (axis === 0) {
+                    var tx = m.x - sx, ty = m.y - sy;
+                    if (Math.abs(tx) < 6 && Math.abs(ty) < 6)
+                        return;                     // not sure yet which way the drag goes
+                    axis = Math.abs(tx) >= Math.abs(ty) ? 1 : 2;
+                    dx = axis === 1 ? tx : 0;       // apply the movement made so far
+                    dy = axis === 2 ? ty : 0;
+                }
                 // 0.5 degree per pixel, like Maya's tumble
-                var y = root.yaw - dx * 0.5;
-                while (y > 180) y -= 360;
-                while (y < -180) y += 360;
-                root.yaw = y;
-                root.pitch = Math.max(-80, Math.min(89, root.pitch + dy * 0.5));
+                if (axis === 1) {
+                    var y = root.yaw - dx * 0.5;
+                    while (y > 180) y -= 360;
+                    while (y < -180) y += 360;
+                    root.yaw = y;
+                } else {
+                    root.pitch = Math.max(-80, Math.min(89, root.pitch + dy * 0.5));
+                }
             } else if (mode === 2) {
                 root.zoom = Math.max(0.15, Math.min(6.0, root.zoom * Math.exp((dy - dx) * 0.006)));
             } else if (mode === 3) {

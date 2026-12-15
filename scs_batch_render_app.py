@@ -3253,9 +3253,15 @@ def main():
                                             Qt.NoButton, btn))
                     app.sendEvent(q, ev(QEvent.MouseButtonRelease, QPointF(c.x() + dx, c.y() + dy), btn, Qt.NoButton))
 
-                drag(Qt.LeftButton, -200, 0)            # Alt + left: tumble
+                pitch0 = w.a_viewer.get("pitch")
+                drag(Qt.LeftButton, -200, 30)           # Alt + left, mostly sideways: horizontal only
                 data["drag_yaw_before"] = yaw0
                 data["drag_yaw_after"] = w.a_viewer.get("yaw")
+                data["drag_pitch_unchanged"] = w.a_viewer.get("pitch") == pitch0
+                yaw1 = w.a_viewer.get("yaw")
+                drag(Qt.LeftButton, 25, 60)             # mostly up/down: height only
+                data["drag2_pitch_after"] = w.a_viewer.get("pitch")
+                data["drag2_yaw_unchanged"] = w.a_viewer.get("yaw") == yaw1
                 drag(Qt.RightButton, 0, 100)            # Alt + right: dolly
                 data["dolly_zoom_after"] = w.a_viewer.get("zoom")
                 drag(Qt.MiddleButton, 50, 0)            # middle: pan

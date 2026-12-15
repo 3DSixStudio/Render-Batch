@@ -1,9 +1,7 @@
-**Render Batch v1.5.3** — Maya-style navigation in the 3D preview
+**Render Batch v1.5.4** — 3D preview: rotate one direction at a time
 
-- **Alt + left drag** (or just left drag): tumble around the asset, 0.5° per pixel like Maya.
-- **Alt + right drag** or **mouse wheel**: dolly in / out.
-- **Middle drag** (with or without Alt): pan.
-- **F** (or A, Home, double-click): frame the render again.
-- Rotating is smooth now: the asset turns around a fixed pivot while you drag, and the render frame
-  is re-fitted once when you let go (it glides into place instead of jumping during the drag).
-- Zoom and pan are only for looking; only the angle is saved and used for the render.
+- **Alt + left drag** now follows the direction you start dragging in:
+  - drag **sideways** → only the horizontal angle changes (the height stays the same, even if your hand drifts up or down);
+  - drag **up / down** → only the camera height changes.
+  - Release the mouse and drag again to switch direction.
+- Zoom (Alt + right drag / wheel), pan (middle drag) and F to frame work as before.
