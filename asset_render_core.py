@@ -22,7 +22,7 @@ import time
 import argparse
 import functools
 import traceback
-from mathutils import Vector
+from mathutils import Vector, Matrix
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -225,12 +225,40 @@ def direction(azimuth_deg, elevation_deg):
     return Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el))).normalized()
 
 
+def camera_basis(azimuth_deg, elevation_deg, roll_deg=0.0):
+    """(right, up, back) of the camera. back = target -> camera. Roll turns the camera around
+    its view axis (picked in the app's 3D preview for assets that lie on their side)."""
+    back = direction(azimuth_deg, elevation_deg)
+    fwd = -back
+    right = fwd.cross(Vector((0, 0, 1)))
+    if right.length < 1e-6:
+        right = Vector((1, 0, 0))
+    right.normalize()
+    up = right.cross(fwd).normalized()
+    if roll_deg:
+        r = math.radians(roll_deg)
+        right, up = (right * math.cos(r) + up * math.sin(r)).normalized(), \
+                    (up * math.cos(r) - right * math.sin(r)).normalized()
+    return right, up, back
+
+
 def aim_sun(obj, from_dir):
     # A sun shines along its local -Z. from_dir points from the target to the light.
     obj.rotation_euler = from_dir.to_track_quat('Z', 'Y').to_euler()
 
 
-def place_lights(lights, cam_az, cam_el, kind="object", mult=1.0):
+def place_lights(lights, cam_az, cam_el, kind="object", mult=1.0, roll=0.0):
+    if roll:
+        # camera is rolled: keep the same studio set-up but relative to the camera
+        # (as if the camera were straight at elevation 0), like the app's 3D preview
+        right, up, back = camera_basis(cam_az, cam_el, roll)
+        place_lights(lights, 0.0, 0.0, kind, mult)
+        for name in ("Key", "Fill", "Rim"):
+            # canonical light dir for a camera at az 0 / el 0 (right=X, up=Z, back=-Y)
+            q = lights[name].rotation_euler.to_quaternion()
+            v = q @ Vector((0, 0, 1))
+            aim_sun(lights[name], (right * v.x + up * v.z - back * v.y).normalized())
+        return
     if kind == "skin":
         # soft, mostly frontal light like a studio portrait
         aim_sun(lights["Key"], direction(cam_az + 30.0, 40.0))
@@ -355,13 +383,8 @@ def world_points(objects):
 
 def fit_camera(cam, pts, view, margin_pct, aspect):
     """Place the camera along the view direction so every point is inside the frame."""
-    d_dir = direction(view["azimuth"], view["elevation"])     # target -> camera
+    right, up, d_dir = camera_basis(view["azimuth"], view["elevation"], view.get("roll", 0.0))
     fwd = -d_dir                                               # camera looks along fwd
-    right = fwd.cross(Vector((0, 0, 1)))
-    if right.length < 1e-6:
-        right = Vector((1, 0, 0))
-    right.normalize()
-    up = right.cross(fwd).normalized()
 
     lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
     hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
@@ -408,7 +431,10 @@ def fit_camera(cam, pts, view, margin_pct, aspect):
         target = target + right * (cx * dist) + up * (cy * dist)
 
     cam.location = target + d_dir * dist
-    cam.rotation_euler = fwd.to_track_quat('-Z', 'Y').to_euler()
+    if view.get("roll", 0.0):
+        cam.rotation_euler = Matrix((right, up, d_dir)).transposed().to_euler()
+    else:
+        cam.rotation_euler = fwd.to_track_quat('-Z', 'Y').to_euler()
     data.clip_start = max(dist * 0.001, 1e-4)
     data.clip_end = dist + size * 4
     return dist
@@ -458,10 +484,11 @@ def main():
             if job.get("azimuth") is not None and job.get("elevation") is not None:
                 view["azimuth"] = float(job["azimuth"])
                 view["elevation"] = float(job["elevation"])
+                view["roll"] = float(job.get("roll", 0.0) or 0.0)
             turn = int(job.get("turn", 0) or 0) % 360
             if turn:
                 view["azimuth"] = view["azimuth"] - turn
-            place_lights(lights, view["azimuth"], view["elevation"], kind, args.light)
+            place_lights(lights, view["azimuth"], view["elevation"], kind, args.light, view.get("roll", 0.0))
             frame = pose_frame(objs)
             scene.frame_set(frame)
             # skins use smooth (linear) textures; sharp pixels are for voxel props
@@ -473,7 +500,8 @@ def main():
             n_mesh = sum(1 for o in objs if o.type in RENDERABLE)
             turn_txt = f", turned {turn}°" if turn else ""
             print(f"    {kind}: {len(objs)} object(s), {n_mesh} renderable, frame {frame}, "
-                  f"camera {view['azimuth']:.0f}°/{view['elevation']:.0f}°{turn_txt}, distance {dist:.3f}")
+                  f"camera {view['azimuth']:.0f}°/{view['elevation']:.0f}°"
+                  f"{'/roll %.0f°' % view['roll'] if view.get('roll') else ''}{turn_txt}, distance {dist:.3f}")
             scene.render.filepath = out_path
             bpy.ops.render.render(write_still=True)
             sec = time.time() - start
