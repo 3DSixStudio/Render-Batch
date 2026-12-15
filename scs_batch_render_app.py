@@ -1859,7 +1859,7 @@ class MainWindow(QMainWindow):
     def _pv_cache_base(self, path):
         st = os.stat(path)
         sig = "|".join([os.path.normcase(os.path.abspath(path)), str(st.st_mtime_ns), str(st.st_size),
-                        self._pv_kind_arg(), str(self._pv_smooth()), "v2"])
+                        self._pv_kind_arg(), str(self._pv_smooth()), "v3"])
         return os.path.join(PREVIEW_CACHE, hashlib.sha1(sig.encode("utf-8")).hexdigest()[:20])
 
     def _pv_schedule(self, delay=250):
