@@ -1,0 +1,59 @@
+name: Glass test
+on:
+  push:
+    branches: [glass]
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: |
+          curl -sSL -o b.zip https://download.blender.org/release/Blender5.0/blender-5.0.0-windows-x64.zip
+          7z x -y -ob b.zip > /dev/null
+          B="$(ls -d $PWD/b/blender-*/)blender.exe"
+          cat > make.py <<'PY'
+          import bpy, sys, os
+          bpy.ops.wm.read_factory_settings(use_empty=True)
+          def mat(name, col, alpha=1.0, img=None):
+              m = bpy.data.materials.new(name); m.use_nodes = True
+              nt = m.node_tree; p = nt.nodes["Principled BSDF"]
+              p.inputs[0].default_value = col; p.inputs["Alpha"].default_value = alpha
+              if img:
+                  t = nt.nodes.new("ShaderNodeTexImage"); t.image = img
+                  nt.links.new(t.outputs["Color"], p.inputs[0]); nt.links.new(t.outputs["Alpha"], p.inputs["Alpha"])
+              return m
+          d = os.path.dirname(sys.argv[-1])
+          full = bpy.data.images.new("full", 16, 16, alpha=True); full.pixels[:] = [1, .5, .1, 1] * 256
+          full.filepath_raw = os.path.join(d, "full.png"); full.file_format = 'PNG'; full.save()
+          cut = bpy.data.images.new("cut", 16, 16, alpha=True)
+          cut.pixels[:] = sum(([.2, .8, .2, 1.0 if (i % 16) < 8 else 0.0] for i in range(256)), [])
+          cut.filepath_raw = os.path.join(d, "cut.png"); cut.file_format = 'PNG'; cut.save()
+          bpy.ops.mesh.primitive_cube_add(size=1, location=(-1.4, 0, 0.5)); bpy.context.object.name = "Body"
+          bpy.context.object.data.materials.append(mat("Body", (1, 1, 1, 1), img=full))
+          bpy.ops.mesh.primitive_uv_sphere_add(radius=0.5, location=(0, 0, 0.5)); bpy.context.object.name = "Visor"
+          bpy.context.object.data.materials.append(mat("Visor_Glass", (0, .9, .9, 1), alpha=0.35))
+          bpy.ops.mesh.primitive_plane_add(size=1, location=(1.4, 0, 0.5), rotation=(1.5708, 0, 0)); bpy.context.object.name = "Cut"
+          bpy.context.object.data.materials.append(mat("Leaf_Cutout", (1, 1, 1, 1), img=cut))
+          bpy.ops.export_scene.fbx(filepath=sys.argv[-1], path_mode='COPY', embed_textures=True)
+          PY
+          cat > stats.py <<'PY'
+          import bpy, sys
+          import numpy as np
+          img = bpy.data.images.load(sys.argv[-1]); w, h = img.size
+          px = np.empty(w*h*4, dtype=np.float32); img.pixels.foreach_get(px); a = px[3::4].reshape(h, w)
+          for name, x0, x1 in (("body (left)", 0, w//3), ("visor (middle)", w//3, 2*w//3), ("cutout (right)", 2*w//3, w)):
+              band = a[:, x0:x1]; vis = band[band > 0.02]
+              print(f"ALPHA {name}: max {band.max():.2f}, typical {np.median(vis) if vis.size else 0:.2f}, covered px {vis.size}")
+          PY
+          mkdir -p t
+          "$B" -b --python make.py -- "$(cygpath -w $PWD/t/glass.fbx)" > /dev/null
+          printf '[{"key":"a","path":"%s","name":"glass","azimuth":0,"elevation":0}]' "$(cygpath -m $PWD/t/glass.fbx)" > t/jobs.json
+          "$B" -b --factory-startup --python asset_render_core.py --python-exit-code 1 -- --jobs "$(cygpath -w $PWD/t/jobs.json)" \
+             --output "$(cygpath -w $PWD/t/out)" --width 600 --height 300 --samples 16 | grep -E "transparent|material|!!!|Error|DONE"
+          "$B" -b --python stats.py -- "$(cygpath -w $PWD/t/out/glass.png)" | grep ALPHA
+          "$B" -b --factory-startup --python asset_preview_export.py --python-exit-code 1 -- --fbx "$(cygpath -w $PWD/t/glass.fbx)" --out "$(cygpath -w $PWD/t/pv)" | grep -E "transparent|preview|Error"
+          echo "@@IMG render"; base64 -w 4000 t/out/glass.png; echo "@@END"

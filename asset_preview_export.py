@@ -130,8 +130,9 @@ def export_glb(path):
 
 
 def fix_glb_materials(path):
-    """Preview only: no see-through. Blended materials become alpha-masked (keeps cut-outs,
-    writes depth) and every material is double-sided (FBX with flipped faces stays solid)."""
+    """Preview only: no accidental see-through. Blended materials with a texture alpha become
+    alpha-masked (keeps cut-outs, writes depth); glass with a constant alpha < 1 stays blended.
+    Every material is double-sided (FBX with flipped faces stays solid)."""
     import struct
     with open(path, "rb") as f:
         data = f.read()
@@ -142,8 +143,11 @@ def fix_glb_materials(path):
     n = 0
     for m in js.get("materials", []):
         if m.get("alphaMode") == "BLEND":
-            m["alphaMode"] = "MASK"
-            m.setdefault("alphaCutoff", 0.5)
+            factor = (m.get("pbrMetallicRoughness", {}).get("baseColorFactor") or [1, 1, 1, 1])[3]
+            # real glass (alpha < 1 for the whole material) stays see-through; texture alpha -> cut-out
+            if factor >= 0.99:
+                m["alphaMode"] = "MASK"
+                m.setdefault("alphaCutoff", 0.5)
         m["doubleSided"] = True
         n += 1
     nj = json.dumps(js, separators=(",", ":")).encode("utf-8")

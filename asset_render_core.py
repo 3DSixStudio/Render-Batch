@@ -357,7 +357,7 @@ def pixel_textures(objects, smooth):
 
 
 # Every Principled BSDF of the asset gets the same matte look before rendering
-# (Base Color / textures are kept). Input names differ a little between Blender versions.
+# (Base Color / textures are kept; transparent materials keep their Alpha). Input names differ a little between Blender versions.
 MATERIAL_LOOK = [
     (("Metallic",), 0.0),
     (("Roughness",), 0.8),
@@ -371,12 +371,52 @@ MATERIAL_LOOK = [
 ]
 
 
+def _image_has_transparency(img, max_px=4_000_000):
+    """True if the image really has see-through pixels (alpha < ~0.98 somewhere)."""
+    try:
+        if img is None or img.channels < 4:
+            return False
+        w, h = img.size
+        if w * h == 0 or w * h > max_px:
+            return w * h > max_px            # too big to scan: trust the alpha channel
+        import numpy as np
+        px = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        return bool((px[3::4] < 0.98).any())
+    except Exception:
+        return True                           # can't tell: keep the transparency
+
+
+def _alpha_source(sock):
+    """What drives the Alpha input: ('value', v) | ('texture', None) | ('none', None)."""
+    if not sock.is_linked:
+        v = float(sock.default_value)
+        return ("value", v) if v < 0.999 else ("none", None)
+    link = sock.links[0]
+    node = link.from_node
+    # follow simple pass-through nodes (reroute / math) back to an image
+    for _ in range(4):
+        if node.type == 'TEX_IMAGE':
+            if link.from_socket.name == "Alpha" and _image_has_transparency(node.image):
+                return ("texture", None)
+            return ("none", None)
+        ins = [i for i in node.inputs if i.is_linked]
+        if not ins:
+            break
+        link = ins[0].links[0]
+        node = link.from_node
+    return ("texture", None)                  # some other node set-up: keep it
+
+
 def standard_materials(objects):
-    """Metallic 0, Roughness 0.8, IOR 1.45, Alpha 1, Thin Wall off, Multiscatter GGX,
+    """Metallic 0, Roughness 0.8, IOR 1.45, Thin Wall off, Multiscatter GGX,
     Specular IOR Level 0, Specular Tint white, Anisotropy 0, Anisotropic Rotation 0.
-    Inputs driven by a texture/node are disconnected first so the value really applies."""
+    Inputs driven by a texture/node are disconnected first so the value really applies.
+    Alpha: materials that are really transparent (glass, visor: Alpha < 1, or a texture with
+    see-through pixels) KEEP their transparency; everything else gets Alpha 1."""
     seen = set()
     n_bsdf = 0
+    transparent = []
     for o in objects:
         for slot in getattr(o, "material_slots", []):
             m = slot.material
@@ -384,6 +424,7 @@ def standard_materials(objects):
                 continue
             seen.add(m.name)
             tree = m.node_tree
+            is_clear = False
             for node in tree.nodes:
                 if node.type != 'BSDF_PRINCIPLED':
                     continue
@@ -392,9 +433,13 @@ def standard_materials(objects):
                     node.distribution = 'MULTI_GGX'
                 except Exception:
                     pass
+                keep_alpha = False
+                if "Alpha" in node.inputs:
+                    keep_alpha = _alpha_source(node.inputs["Alpha"])[0] != "none"
+                is_clear = is_clear or keep_alpha
                 for names, value in MATERIAL_LOOK:
                     sock = next((node.inputs[nm] for nm in names if nm in node.inputs), None)
-                    if sock is None:
+                    if sock is None or (keep_alpha and sock.name == "Alpha"):
                         continue
                     for link in list(sock.links):
                         tree.links.remove(link)
@@ -406,13 +451,26 @@ def standard_materials(objects):
                             sock.default_value = value
                     except Exception as e:
                         print(f"!!! {m.name}: could not set {sock.name}: {e}")
-            # nothing is transparent any more
-            for attr, val in (("surface_render_method", 'DITHERED'), ("blend_method", 'OPAQUE')):
+            if is_clear:
+                transparent.append(m.name)
+                opts = (("surface_render_method", 'BLENDED'), ("blend_method", 'BLEND'))
+            else:
+                opts = (("surface_render_method", 'DITHERED'), ("blend_method", 'OPAQUE'))
+            for attr, val in opts:
                 try:
                     setattr(m, attr, val)
                     break
                 except Exception:
                     continue
+            if is_clear:
+                for attr, val in (("use_backface_culling", False), ("show_transparent_back", True)):
+                    try:
+                        setattr(m, attr, val)
+                    except Exception:
+                        pass
+    if transparent:
+        print("    transparent material(s) kept: " + ", ".join(transparent[:8])
+              + (" ..." if len(transparent) > 8 else ""))
     return len(seen), n_bsdf
 
 
