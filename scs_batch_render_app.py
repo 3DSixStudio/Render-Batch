@@ -2048,7 +2048,7 @@ class MainWindow(QMainWindow):
         self.a_viewer.set(busy=False, dragging=True)
         self.a_viewer.set_view(az, el, roll, zoom=1.0, panX=0.0, panY=0.0,
                                frameAspect=aspect, tanV=asset_tan_v(aspect),
-                               lightMult=self.a_sp_light.value() / 100.0)
+                               lightMult=(self.a_sp_light.value() / 100.0) ** 2.2)
         self._pv_refit()
         self.a_viewer.set(dragging=False)
         if self.a_view_stack.currentIndex() == 0:
@@ -2371,7 +2371,7 @@ class MainWindow(QMainWindow):
     # real render), so the brightness can be judged on the final look. The 3D view's lights follow at once.
     def _lp_changed(self, *_):
         if hasattr(self, "a_viewer"):
-            self.a_viewer.set(lightMult=self.a_sp_light.value() / 100.0)
+            self.a_viewer.set(lightMult=(self.a_sp_light.value() / 100.0) ** 2.2)
         # only for changes made by the user (not while settings load at start-up)
         if hasattr(self, "lp_timer") and self.a_sp_light.isVisible():
             self.lp_timer.start(900)
@@ -2422,8 +2422,12 @@ class MainWindow(QMainWindow):
         self.lp_light = self.a_sp_light.value()
         self.lp_rel = rel
         self.lp_t0 = time.time()
-        self._pv_show(False, auto=True)
-        self.a_lbl_img.setText(f"Rendering light preview ({self.lp_light} %)  ·  {self._elide(rel, 30)}…")
+        # keep showing the 3D view (its light already follows) until the real render is ready
+        if self.a_view_stack.currentIndex() == 0:
+            self.a_lbl_img.setText(f"Rendering light preview ({self.lp_light} %)  ·  {self._elide(rel, 30)}…")
+        else:
+            self._pv_show(True, auto=True)
+            self.a_lbl_img.setText(f"Rendering light preview ({self.lp_light} %)  ·  {self._elide(rel, 30)}…")
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.finished.connect(lambda code, st: self._lp_done(proc, os.path.join(out, name + ".png")))
@@ -2447,8 +2451,8 @@ class MainWindow(QMainWindow):
         self.a_last_image = png
         self.a_last_caption = (f"Light preview {self.lp_light} %  ·  {self._elide(self.lp_rel, 26)}  ·  "
                                f"{time.time() - self.lp_t0:.1f}s  ·  small & fast, final render is sharper")
-        if self.a_view_stack.currentIndex() == 1:
-            self.a_lbl_img.setText(self.a_last_caption)
+        self._pv_show(False, auto=True)
+        self.a_lbl_img.setText(self.a_last_caption)
 
     def _asset_line(self, line):
         if line.startswith("@@SCS "):

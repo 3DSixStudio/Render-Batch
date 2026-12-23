@@ -561,8 +561,20 @@ def fit_camera(cam, pts, view, margin_pct, aspect):
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+# "Light strength" is how bright the IMAGE looks, not raw light energy: the screen shows brightness
+# on a curve (sRGB), so 1.5x energy only looks ~1.2x brighter. energy = strength ** 2.2 makes
+# 72 % look about 72 % as bright and 150 % about 1.5x as bright; 100 % is unchanged.
+LIGHT_CURVE = 2.2
+
+
+def light_energy(strength):
+    return max(0.0, float(strength)) ** LIGHT_CURVE
+
+
 def main():
     args = parse_args()
+    args.light_strength = args.light
+    args.light = light_energy(args.light)
     with open(args.jobs, "r", encoding="utf-8") as f:
         jobs = json.load(f)
     out_dir = os.path.abspath(args.output)

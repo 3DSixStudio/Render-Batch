@@ -1,0 +1,35 @@
+name: Light test
+on:
+  push:
+    branches: [light-curve]
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: |
+          curl -sSL -o b.zip https://download.blender.org/release/Blender5.0/blender-5.0.0-windows-x64.zip
+          7z x -y -ob b.zip > /dev/null
+          B="$(ls -d $PWD/b/blender-*/)blender.exe"
+          "$B" -b --factory-startup --python-expr "import bpy,sys;bpy.ops.wm.read_factory_settings(use_empty=True);bpy.ops.mesh.primitive_monkey_add();m=bpy.data.materials.new('G');m.use_nodes=True;m.node_tree.nodes['Principled BSDF'].inputs[0].default_value=(0.2,0.6,0.3,1);bpy.context.object.data.materials.append(m);bpy.ops.export_scene.fbx(filepath=sys.argv[-1])" -- "$(cygpath -w $PWD/m.fbx)" > /dev/null
+          printf '[{"key":"a","path":"%s","name":"m"}]' "$(cygpath -m $PWD/m.fbx)" > jobs.json
+          cat > stats.py <<'PY'
+          import bpy, sys
+          import numpy as np
+          img = bpy.data.images.load(sys.argv[-1])
+          px = np.empty(img.size[0]*img.size[1]*4, dtype=np.float32); img.pixels.foreach_get(px)
+          px = px.reshape(-1, 4); m = px[:, 3] > 0.99
+          # image pixels are linear in Blender: back to sRGB for "how it looks"
+          lin = px[m, :3].mean(1)
+          srgb = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1/2.4) - 0.055)
+          print("LOOK", sys.argv[-2], round(float(srgb.mean()) * 255, 1))
+          PY
+          for L in 0.72 1.00 1.07 1.50; do
+            "$B" -b --factory-startup --python asset_render_core.py --python-exit-code 1 -- --jobs "$(cygpath -w $PWD/jobs.json)" \
+              --output "$(cygpath -w $PWD/out_$L)" --width 256 --height 256 --samples 16 --light $L > /dev/null
+            "$B" -b --python stats.py -- $L "$(cygpath -w $PWD/out_$L/m.png)" | grep LOOK
+          done
