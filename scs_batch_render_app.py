@@ -1628,10 +1628,25 @@ class MainWindow(QMainWindow):
         return os.path.normcase(os.path.abspath(self.a_ed_dir.text().strip().strip('"') or "_"))
 
     def _asset_remember_unchecked(self):
+        """Remember the ticks the user changed by hand (compared with the default tick of each file)."""
         if not self.a_items:
             return
-        un = [k for k, it in self.a_items.items() if it.checkState(0) != Qt.Checked]
+        un, on = [], []
+        for k, it in self.a_items.items():
+            ticked = it.checkState(0) == Qt.Checked
+            default = it.data(0, Qt.UserRole + 1) is not False
+            if ticked != default:
+                (on if ticked else un).append(k)
         self.settings.setdefault("asset_unchecked", {})[self._asset_key_dir] = un
+        self.settings.setdefault("asset_checked", {})[self._asset_key_dir] = on
+
+    @staticmethod
+    def _is_loop_idle(rel):
+        return "-loop-idle" in os.path.basename(rel).lower()
+
+    def _asset_idle_rule(self, rels):
+        """Skin folders: only the *-Loop-Idle files are ticked by default (Asset type Auto or Skin)."""
+        return self.a_cmb_kind.currentIndex() != 1 and any(self._is_loop_idle(r) for r in rels)
 
     # ---- per-file camera angle
     # Each file has either a "turn" (0/90/180/270, relative to the default angle) or its own
@@ -1816,7 +1831,7 @@ class MainWindow(QMainWindow):
         for sp in (self.a_sp_elev, self.a_sp_margin, self.a_sp_w, self.a_sp_h):
             sp.valueChanged.connect(self._pv_options_changed)
         # these change the exported preview itself (asset type / texture filtering)
-        self.a_cmb_kind.currentIndexChanged.connect(lambda *_: self._pv_schedule())
+        self.a_cmb_kind.currentIndexChanged.connect(lambda *_: (self.asset_scan(), self._pv_schedule()))
         self.a_chk_pixel.toggled.connect(lambda *_: self._pv_schedule())
 
     def _pv_show(self, three_d, auto=False):
@@ -2127,22 +2142,33 @@ class MainWindow(QMainWindow):
         files.sort(key=lambda p: os.path.relpath(p, folder).lower())
 
         unchecked = set(self.settings.get("asset_unchecked", {}).get(self._asset_key_dir, []))
+        checked = set(self.settings.get("asset_checked", {}).get(self._asset_key_dir, []))
+        rels = [os.path.relpath(p, folder) for p in files]
+        idle_rule = self._asset_idle_rule(rels)
+        self.a_idle_rule = idle_rule
+        # image names: *-Loop-Idle files get the plain name first (Boy-Loop-Idle -> Boy.png,
+        # Boy-Loop-Walk -> Boy_2.png), whatever their place in the list
+        out_names, used = {}, {}
+        for rel in sorted(rels, key=lambda r: (not self._is_loop_idle(r), r.lower())):
+            name = self.asset_output_name(os.path.splitext(os.path.basename(rel))[0])
+            n = used.get(name.lower(), 0) + 1
+            used[name.lower()] = n
+            out_names[rel] = (name, n, name if n == 1 else f"{name}_{n}")
         turns = dict(self.settings.get("asset_turn", {}).get(self._asset_key_dir, {}))
         angles = dict(self.settings.get("asset_angle", {}).get(self._asset_key_dir, {}))
         if hasattr(self, "pv_meta"):
             self.pv_meta = {}
             self.pv_rel = None
-        used = {}
         self.a_tree.blockSignals(True)
         for p in files:
             rel = os.path.relpath(p, folder)
-            name = self.asset_output_name(os.path.splitext(os.path.basename(p))[0])
-            n = used.get(name.lower(), 0) + 1
-            used[name.lower()] = n
-            out_name = name if n == 1 else f"{name}_{n}"
+            name, n, out_name = out_names[rel]
             it = QTreeWidgetItem([rel, out_name + ".png", "", ""])
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            it.setCheckState(0, Qt.Unchecked if rel in unchecked else Qt.Checked)
+            default = self._is_loop_idle(rel) if idle_rule else True
+            ticked = (default and rel not in unchecked) or (not default and rel in checked)
+            it.setCheckState(0, Qt.Checked if ticked else Qt.Unchecked)
+            it.setData(0, Qt.UserRole + 1, default)
             it.setData(0, Qt.UserRole, rel)
             it.setData(1, Qt.UserRole, out_name)
             it.setToolTip(0, p)
@@ -2174,7 +2200,12 @@ class MainWindow(QMainWindow):
         for it in self.a_items.values():
             on = it.checkState(0) == Qt.Checked
             it.setForeground(0, QBrush(C_ON if on else C_DIM))
-        self.a_lbl_count.setText(f"{n} FBX file(s) found  ·  {c} ticked" if n else "No FBX files in this folder.")
+        txt = f"{n} FBX file(s) found  ·  {c} ticked" if n else "No FBX files in this folder."
+        if n and getattr(self, "a_idle_rule", False):
+            idle = [it for it in self.a_items.values() if self._is_loop_idle(it.data(0, Qt.UserRole))]
+            idle_on = sum(1 for it in idle if it.checkState(0) == Qt.Checked)
+            txt += f"  ·  skin folder: {idle_on}/{len(idle)} -Loop-Idle ticked, other files unticked by default"
+        self.a_lbl_count.setText(txt)
         self.a_st_selected.set(c, f"{n - c} skipped" if n else "Ticked files")
 
     def _asset_set_status(self, key, text, color):
@@ -3279,6 +3310,20 @@ def main():
                 data["preview3d_error"] = repr(e)
 
             def _finish():
+                # skin folder tick rule (-Loop-Idle ticked, others not) with dummy files
+                try:
+                    tmpd = tempfile.mkdtemp(prefix="rb_selftest_")
+                    for fn in ("Boy-Loop-Death.fbx", "Boy-Loop-Idle.fbx", "Boy-Once-Jump.fbx",
+                               "Girl-Loop-Idle.fbx", "Rock.fbx"):
+                        open(os.path.join(tmpd, fn), "wb").close()
+                    w.a_cmb_kind.setCurrentIndex(0)
+                    w.a_ed_dir.setText(tmpd)
+                    w.asset_scan()
+                    data["skin_scan"] = {k: [it.checkState(0) == Qt.Checked, it.data(1, Qt.UserRole)]
+                                         for k, it in w.a_items.items()}
+                    data["skin_count_label"] = w.a_lbl_count.text()
+                except Exception as e:
+                    data["skin_scan_error"] = repr(e)
                 with open(report, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=1)
                 app.quit()
@@ -3348,7 +3393,43 @@ def main():
                 drag(Qt.MiddleButton, 50, 0)            # middle: pan
                 data["pan_x_after"] = w.a_viewer.get("panX")
                 w.a_viewer.root.frameAll()
-                QTimer.singleShot(1500, lambda: (_screen("after"), _turn()))
+                # rotate gizmo: green ring = turntable, yellow ring = tilt the picture
+                w.a_viewer.set_view(-35.0, 20.0, 0.0)
+                w._pv_refit()
+
+                def _gizmo():
+                    try:
+                        def js(v):
+                            return v.toVariant() if hasattr(v, "toVariant") else v
+                        fr = [list(p) for p in js(w.a_viewer.get("ringFront"))]
+                        gc = list(js(w.a_viewer.get("gizmoCenter")))
+                        data["ring_front"] = [[round(float(x), 1) for x in p] for p in fr]
+                        g0 = w.a_viewer.view()
+
+                        def dragp(p0, dx, dy):
+                            start = QPointF(float(p0[0]), float(p0[1]))
+                            app.sendEvent(q, ev(QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton,
+                                                Qt.NoModifier))
+                            for i in range(1, 21):
+                                app.sendEvent(q, ev(QEvent.MouseMove, QPointF(start.x() + dx * i / 20,
+                                                                              start.y() + dy * i / 20),
+                                                    Qt.NoButton, Qt.LeftButton, Qt.NoModifier))
+                            app.sendEvent(q, ev(QEvent.MouseButtonRelease, QPointF(start.x() + dx, start.y() + dy),
+                                                Qt.LeftButton, Qt.NoButton, Qt.NoModifier))
+                        dragp(fr[1], 80, 0)
+                        g1 = w.a_viewer.view()
+                        data["gizmo_green"] = [round(v, 1) for v in g0] + ["->"] + [round(v, 1) for v in g1]
+                        vr = float(w.a_viewer.get("viewRingPx"))
+                        dragp([gc[0] + vr, gc[1]], 0, -60)
+                        g2 = w.a_viewer.view()
+                        data["gizmo_view_ring"] = [round(v, 1) for v in g2]
+                    except Exception as e:
+                        data["gizmo_error"] = repr(e)
+                    _screen("after")
+                    _turn()
+                QTimer.singleShot(800, _gizmo)
+                return
+                QTimer.singleShot(1500, lambda: (_screen("after"), _turn()))  # (not reached)
 
             def _turn():
                 w.a_viewer.set_view(145.0, 20.0, 30.0)
