@@ -3399,8 +3399,10 @@ def main():
 
                 def _gizmo():
                     try:
-                        fr = [list(p) for p in w.a_viewer.get("ringFront")]
-                        gc = list(w.a_viewer.get("gizmoCenter"))
+                        def js(v):
+                            return v.toVariant() if hasattr(v, "toVariant") else v
+                        fr = [list(p) for p in js(w.a_viewer.get("ringFront"))]
+                        gc = list(js(w.a_viewer.get("gizmoCenter")))
                         data["ring_front"] = [[round(float(x), 1) for x in p] for p in fr]
                         g0 = w.a_viewer.view()
 
