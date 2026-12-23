@@ -1521,7 +1521,7 @@ class MainWindow(QMainWindow):
         lrow = QHBoxLayout()
         lrow.setSpacing(6)
         lrow.addWidget(self.a_sp_light, 1)
-        self.a_btn_lp = self._btn("Preview", lambda: self._lp_render(), "pill")
+        self.a_btn_lp = self._btn("Preview", lambda: self._lp_render(show=True), "pill")
         self.a_btn_lp.setToolTip("Quick render of the selected file with the current light (small size, few samples)")
         lrow.addWidget(self.a_btn_lp)
         g.addLayout(lrow, 4, 1)
@@ -1842,6 +1842,7 @@ class MainWindow(QMainWindow):
         self.a_chk_pixel.toggled.connect(lambda *_: self._pv_schedule())
         # light strength: live in the 3D view + quick real render after a short pause
         self.lp_proc = None
+        self.lp_show_when_done = False
         self.lp_timer = QTimer(self)
         self.lp_timer.setSingleShot(True)
         self.lp_timer.timeout.connect(self._lp_render)
@@ -2048,7 +2049,7 @@ class MainWindow(QMainWindow):
         self.a_viewer.set(busy=False, dragging=True)
         self.a_viewer.set_view(az, el, roll, zoom=1.0, panX=0.0, panY=0.0,
                                frameAspect=aspect, tanV=asset_tan_v(aspect),
-                               lightMult=self.a_sp_light.value() / 100.0)
+                               lightMult=(self.a_sp_light.value() / 100.0) ** 2.2)
         self._pv_refit()
         self.a_viewer.set(dragging=False)
         if self.a_view_stack.currentIndex() == 0:
@@ -2371,9 +2372,10 @@ class MainWindow(QMainWindow):
     # real render), so the brightness can be judged on the final look. The 3D view's lights follow at once.
     def _lp_changed(self, *_):
         if hasattr(self, "a_viewer"):
-            self.a_viewer.set(lightMult=self.a_sp_light.value() / 100.0)
+            self.a_viewer.set(lightMult=(self.a_sp_light.value() / 100.0) ** 2.2)
         # only for changes made by the user (not while settings load at start-up)
         if hasattr(self, "lp_timer") and self.a_sp_light.isVisible():
+            self.lp_show_when_done = False      # auto: render in the background, stay on the 3D view
             self.lp_timer.start(900)
 
     def _lp_target(self):
@@ -2383,9 +2385,11 @@ class MainWindow(QMainWindow):
             it = ticked[0] if ticked else None
         return it
 
-    def _lp_render(self):
+    def _lp_render(self, show=None):
         if self._busy():
             return
+        if show is not None:
+            self.lp_show_when_done = show
         it = self._lp_target()
         exe = self.blender_exe()
         if it is None or not exe or not os.path.isfile(exe):
@@ -2422,7 +2426,7 @@ class MainWindow(QMainWindow):
         self.lp_light = self.a_sp_light.value()
         self.lp_rel = rel
         self.lp_t0 = time.time()
-        self._pv_show(False, auto=True)
+        # never jump away from the view the user is looking at while the render runs
         self.a_lbl_img.setText(f"Rendering light preview ({self.lp_light} %)  ·  {self._elide(rel, 30)}…")
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
@@ -2447,8 +2451,14 @@ class MainWindow(QMainWindow):
         self.a_last_image = png
         self.a_last_caption = (f"Light preview {self.lp_light} %  ·  {self._elide(self.lp_rel, 26)}  ·  "
                                f"{time.time() - self.lp_t0:.1f}s  ·  small & fast, final render is sharper")
-        if self.a_view_stack.currentIndex() == 1:
+        if getattr(self, "lp_show_when_done", False):
+            self._pv_show(False, auto=True)          # the Preview button was pressed: show the image
             self.a_lbl_img.setText(self.a_last_caption)
+        elif self.a_view_stack.currentIndex() == 1:
+            self.a_lbl_img.setText(self.a_last_caption)
+        else:
+            self.a_lbl_img.setText(f"3D preview  ·  light {self.lp_light} %  ·  "
+                                   f"quick render ready → Last image")
 
     def _asset_line(self, line):
         if line.startswith("@@SCS "):

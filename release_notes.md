@@ -1,10 +1,9 @@
-**Render Batch v1.6.1** — Asset Render: see the light while you change it
+**Render Batch v1.6.2** — Light strength you can see
 
-- Changing **Light strength** now shows the result:
-  - the **3D view** gets brighter / darker at once;
-  - about 1 second after you stop changing it, a **quick real render** of the selected file
-    (small size, up to 24 samples, same lights / angle / settings as the final render) appears in the Preview card.
-    It takes a few seconds; changing the value again restarts it.
-- New **Preview** button next to Light strength to make that quick render at any time.
-- No file selected? The first ticked file is used. The quick render is saved in a temporary folder, not in your output folder.
-- Switch back with the **3D view** button.
+- **Light strength now means how bright the image looks.** Before, it multiplied the raw light energy, and
+  because the screen shows brightness on a curve, 72 % vs 107 % looked almost the same (only ~12 % apart).
+  Now 72 % looks about 28 % darker and 150 % clearly brighter. **100 % is unchanged.**
+  (If you had set another value before, check it once with Preview.)
+- Changing Light strength **no longer jumps away from the 3D view**: the 3D view follows at once, and the quick
+  render runs in the background; when it is ready the caption says so and it is in **Last image**.
+- The **Preview** button next to Light strength still renders and shows the image right away.
