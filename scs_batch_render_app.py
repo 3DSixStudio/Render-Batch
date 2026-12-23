@@ -1517,7 +1517,14 @@ class MainWindow(QMainWindow):
         self.a_sp_light.setRange(10, 400)
         self.a_sp_light.setValue(100)
         self.a_sp_light.setSuffix(" %")
-        g.addWidget(self.a_sp_light, 4, 1)
+        self.a_sp_light.setToolTip("Changing it shows a quick render of the selected file in the Preview")
+        lrow = QHBoxLayout()
+        lrow.setSpacing(6)
+        lrow.addWidget(self.a_sp_light, 1)
+        self.a_btn_lp = self._btn("Preview", lambda: self._lp_render(), "pill")
+        self.a_btn_lp.setToolTip("Quick render of the selected file with the current light (small size, few samples)")
+        lrow.addWidget(self.a_btn_lp)
+        g.addLayout(lrow, 4, 1)
         chk = QHBoxLayout()
         self.a_chk_transparent = QCheckBox("Transparent bg")
         self.a_chk_transparent.setChecked(True)
@@ -1833,6 +1840,12 @@ class MainWindow(QMainWindow):
         # these change the exported preview itself (asset type / texture filtering)
         self.a_cmb_kind.currentIndexChanged.connect(lambda *_: (self.asset_scan(), self._pv_schedule()))
         self.a_chk_pixel.toggled.connect(lambda *_: self._pv_schedule())
+        # light strength: live in the 3D view + quick real render after a short pause
+        self.lp_proc = None
+        self.lp_timer = QTimer(self)
+        self.lp_timer.setSingleShot(True)
+        self.lp_timer.timeout.connect(self._lp_render)
+        self.a_sp_light.valueChanged.connect(self._lp_changed)
 
     def _pv_show(self, three_d, auto=False):
         self.a_view_stack.setCurrentIndex(0 if three_d else 1)
@@ -2034,7 +2047,8 @@ class MainWindow(QMainWindow):
         # new file: jump straight to its framing (no glide from the previous asset)
         self.a_viewer.set(busy=False, dragging=True)
         self.a_viewer.set_view(az, el, roll, zoom=1.0, panX=0.0, panY=0.0,
-                               frameAspect=aspect, tanV=asset_tan_v(aspect))
+                               frameAspect=aspect, tanV=asset_tan_v(aspect),
+                               lightMult=self.a_sp_light.value() / 100.0)
         self._pv_refit()
         self.a_viewer.set(dragging=False)
         if self.a_view_stack.currentIndex() == 0:
@@ -2324,14 +2338,23 @@ class MainWindow(QMainWindow):
         self.a_lbl_now.setText("Starting Blender...")
         self.a_lbl_time.setText("")
 
+        args = self._asset_render_args(self.a_jobs_path, out)
+        if test:
+            self.a_log.appendPlainText(f"\n=== TEST RENDER: {jobs[0]['key']} -> {out} ===")
+            self.a_status.setText(f"Test render: {jobs[0]['key']}  (saved in the _Test folder)")
+        else:
+            self.a_log.appendPlainText(f"\n=== ASSET RENDER: {len(jobs)} FBX file(s) -> {out} ===")
+        self._start_process(exe, args, "asset")
+
+    def _asset_render_args(self, jobs_path, out, width=None, height=None, samples=None):
         args = ["--background", "--python", ASSET_CORE, "--python-exit-code", "1", "--",
-                "--jobs", self.a_jobs_path, "--output", out,
+                "--jobs", jobs_path, "--output", out,
                 "--view", "front" if self.a_rb_front.isChecked() else "three_quarter",
                 "--kind", ["auto", "object", "skin"][self.a_cmb_kind.currentIndex()],
                 "--margin", str(self.a_sp_margin.value()),
-                "--width", str(self.a_sp_w.value()), "--height", str(self.a_sp_h.value()),
+                "--width", str(width or self.a_sp_w.value()), "--height", str(height or self.a_sp_h.value()),
                 "--engine", "eevee" if self.a_cmb_engine.currentIndex() == 1 else "cycles",
-                "--samples", str(self.a_sp_samples.value()),
+                "--samples", str(samples or self.a_sp_samples.value()),
                 "--light", f"{self.a_sp_light.value() / 100.0:.2f}"]
         if self.a_sp_elev.value() != self.a_sp_elev.minimum():
             args += ["--elevation", str(self.a_sp_elev.value())]
@@ -2341,12 +2364,91 @@ class MainWindow(QMainWindow):
             args.append("--smooth-textures")
         if self.chk_gpu.isChecked():
             args.append("--gpu")
-        if test:
-            self.a_log.appendPlainText(f"\n=== TEST RENDER: {jobs[0]['key']} -> {out} ===")
-            self.a_status.setText(f"Test render: {jobs[0]['key']}  (saved in the _Test folder)")
-        else:
-            self.a_log.appendPlainText(f"\n=== ASSET RENDER: {len(jobs)} FBX file(s) -> {out} ===")
-        self._start_process(exe, args, "asset")
+        return args
+
+    # ================================================================== light preview
+    # Changing "Light strength" re-renders the selected file small and fast (same scene set-up as the
+    # real render), so the brightness can be judged on the final look. The 3D view's lights follow at once.
+    def _lp_changed(self, *_):
+        if hasattr(self, "a_viewer"):
+            self.a_viewer.set(lightMult=self.a_sp_light.value() / 100.0)
+        # only for changes made by the user (not while settings load at start-up)
+        if hasattr(self, "lp_timer") and self.a_sp_light.isVisible():
+            self.lp_timer.start(900)
+
+    def _lp_target(self):
+        it = self.a_tree.currentItem()
+        if it is None:
+            ticked = [i for i in self.a_items.values() if i.checkState(0) == Qt.Checked]
+            it = ticked[0] if ticked else None
+        return it
+
+    def _lp_render(self):
+        if self._busy():
+            return
+        it = self._lp_target()
+        exe = self.blender_exe()
+        if it is None or not exe or not os.path.isfile(exe):
+            self.a_lbl_img.setText("Select a file to see the light preview")
+            return
+        folder = self.a_ed_dir.text().strip().strip('"')
+        rel = it.data(0, Qt.UserRole)
+        path = os.path.join(folder, rel)
+        if not os.path.isfile(path):
+            return
+        if self.lp_proc is not None and self.lp_proc.state() != QProcess.NotRunning:
+            try:
+                self.lp_proc.finished.disconnect()
+            except Exception:
+                pass
+            self.lp_proc.kill()
+            self.lp_proc.waitForFinished(2000)
+        out = os.path.join(PREVIEW_CACHE, "light")
+        os.makedirs(out, exist_ok=True)
+        name = "light_preview"
+        try:
+            os.remove(os.path.join(out, name + ".png"))
+        except OSError:
+            pass
+        job = dict({"key": rel, "path": path, "name": name, "turn": self._asset_turn_of(it)},
+                   **self._asset_angle_job(it))
+        jobs_path = os.path.join(out, "jobs.json")
+        with open(jobs_path, "w", encoding="utf-8") as f:
+            json.dump([job], f, ensure_ascii=False)
+        w, h = self.a_sp_w.value(), self.a_sp_h.value()
+        k = min(1.0, 480.0 / max(w, h))
+        samples = min(self.a_sp_samples.value(), 24)
+        args = self._asset_render_args(jobs_path, out, max(16, int(w * k)), max(16, int(h * k)), samples)
+        self.lp_light = self.a_sp_light.value()
+        self.lp_rel = rel
+        self.lp_t0 = time.time()
+        self._pv_show(False, auto=True)
+        self.a_lbl_img.setText(f"Rendering light preview ({self.lp_light} %)  ·  {self._elide(rel, 30)}…")
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.finished.connect(lambda code, st: self._lp_done(proc, os.path.join(out, name + ".png")))
+        self.lp_proc = proc
+        proc.start(exe, args)
+
+    def _lp_done(self, proc, png):
+        if proc is not self.lp_proc:
+            return
+        self.lp_proc = None
+        if not os.path.isfile(png):
+            tail = bytes(proc.readAll()).decode("utf-8", "replace").strip().splitlines()[-3:]
+            self.a_log.appendPlainText("\n=== Light preview failed ===\n" + "\n".join(tail))
+            self.a_lbl_img.setText("Light preview failed (details in the Log)")
+            return
+        pm = QPixmap(png)
+        if pm.isNull():
+            return
+        self.a_img.set_image(pm)
+        self.a_img.setToolTip(png)
+        self.a_last_image = png
+        self.a_last_caption = (f"Light preview {self.lp_light} %  ·  {self._elide(self.lp_rel, 26)}  ·  "
+                               f"{time.time() - self.lp_t0:.1f}s  ·  small & fast, final render is sharper")
+        if self.a_view_stack.currentIndex() == 1:
+            self.a_lbl_img.setText(self.a_last_caption)
 
     def _asset_line(self, line):
         if line.startswith("@@SCS "):
@@ -3310,6 +3412,35 @@ def main():
                 data["preview3d_error"] = repr(e)
 
             def _finish():
+                # optional: light preview with a real Blender (RB_SELFTEST_BLENDER + RB_SELFTEST_FBX_DIR)
+                bl = os.environ.get("RB_SELFTEST_BLENDER")
+                fdir = os.environ.get("RB_SELFTEST_FBX_DIR")
+                if bl and fdir and not data.get("_lp_started"):
+                    data["_lp_started"] = True
+                    try:
+                        w._add_blender_item(bl, "selftest", select=True)
+                        w.a_ed_dir.setText(fdir)
+                        w.asset_scan()
+                        w.a_tree.setCurrentItem(next(iter(w.a_items.values())))
+                        w.a_sp_light.setValue(150)          # user change -> quick render after 0.9 s
+                        data["lp_timer_started"] = w.lp_timer.isActive()
+                    except Exception as e:
+                        data["lp_error"] = repr(e)
+
+                    def _wait(n=0):
+                        busy = w.lp_timer.isActive() or (w.lp_proc is not None)
+                        if busy and n < 120:
+                            QTimer.singleShot(500, lambda: _wait(n + 1))
+                            return
+                        data["lp_caption"] = w.a_lbl_img.text()
+                        data["lp_png"] = getattr(w, "a_last_image", "")
+                        try:
+                            w.a_img.grab().save(shot + "_lightpv.png")
+                        except Exception as e:
+                            data["lp_shot_error"] = repr(e)
+                        _finish()
+                    QTimer.singleShot(500, _wait)
+                    return
                 # skin folder tick rule (-Loop-Idle ticked, others not) with dummy files
                 try:
                     tmpd = tempfile.mkdtemp(prefix="rb_selftest_")

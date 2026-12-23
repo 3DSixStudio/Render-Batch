@@ -147,6 +147,7 @@ Rectangle {
     property real dist: 5
     property vector3d target: Qt.vector3d(0, 0, 0)
     property real zoom: 1.0
+    property real lightMult: 1.0      // "Light strength" of the Render Options
     property real panX: 0.0           // view-only pan (world units, camera space)
     property real panY: 0.0
     property bool dragging: false
@@ -203,10 +204,10 @@ Rectangle {
                     clipFar: root.dist * 40 + 10
                 }
                 // lights follow the camera like the renderer's key / fill / rim
-                DirectionalLight { eulerRotation: Qt.vector3d(-38, 35, 0); brightness: 1.55 }
-                DirectionalLight { eulerRotation: Qt.vector3d(-12, -60, 0); brightness: 0.55 }
-                DirectionalLight { eulerRotation: Qt.vector3d(-45, 165, 0); brightness: 0.8 }
-                DirectionalLight { eulerRotation: Qt.vector3d(50, 0, 0); brightness: 0.35 }
+                DirectionalLight { eulerRotation: Qt.vector3d(-38, 35, 0); brightness: 1.55 * root.lightMult }
+                DirectionalLight { eulerRotation: Qt.vector3d(-12, -60, 0); brightness: 0.55 * root.lightMult }
+                DirectionalLight { eulerRotation: Qt.vector3d(-45, 165, 0); brightness: 0.8 * root.lightMult }
+                DirectionalLight { eulerRotation: Qt.vector3d(50, 0, 0); brightness: 0.35 * root.lightMult }
             }
         }
 
